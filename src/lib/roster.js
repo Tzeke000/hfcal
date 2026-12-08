@@ -54,7 +54,9 @@ export var RANKS = [
 ];
 
 export var ROSTER_KEY = 'hfcalc_roster_v1';
-// Shape: { state: 'skipped' | 'pending' | 'sent', at: ISO, entry?: {...} }
+// Shape: { state: 'skipped' | 'pending' | 'sent' | 'already', at: ISO, entry?: {...} }
+// 'already' (v1.68): the operator said they are already on the list —
+// answered somewhere else (Safari vs the Home Screen app, another phone).
 
 export function getRosterConfig() {
   // The browser suite drives the feature against a stubbed same-origin
@@ -88,7 +90,7 @@ export function isRosterConfigured(cfg) {
 export function loadRoster() {
   try {
     var v = JSON.parse(localStorage.getItem(ROSTER_KEY) || 'null');
-    return (v && typeof v === 'object' && /^(skipped|pending|sent)$/.test(v.state)) ? v : null;
+    return (v && typeof v === 'object' && /^(skipped|pending|sent|already)$/.test(v.state)) ? v : null;
   } catch (e) { return null; }
 }
 function saveRoster(v) {
@@ -148,6 +150,13 @@ export function submitRoster(entry, meta, cfg) {
 // SKIP: remembered, nothing sent.
 export function skipRoster(now) {
   return saveRoster({ state: 'skipped', at: (now || new Date()).toISOString() });
+}
+
+// "I'M ALREADY ON THE LIST": answered elsewhere; remembered, nothing sent.
+// (v1.68 — people answered in Safari, added the app to the Home Screen, and
+// were asked again there: iPhone keeps the two apart.)
+export function markAlreadyOnList(now) {
+  return saveRoster({ state: 'already', at: (now || new Date()).toISOString() });
 }
 
 // SEND: stored as pending first (so no signal loses nothing), then sent.

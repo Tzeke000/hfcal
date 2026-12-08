@@ -71,3 +71,21 @@ export function platformLabel() {
     return 'Computer (web)';
   } catch (e) { return 'unknown'; }
 }
+
+// An iPhone/iPad Safari TAB, as opposed to the app added to the Home Screen
+// (v1.68). iOS keeps a separate store for each, and Safari wipes a website's
+// store after about a week without a visit; the Home Screen app keeps its
+// own. So "already answered" written in a Safari tab is not seen by the
+// Home Screen app, and may not even survive in Safari — which is how people
+// were asked for the user list two and three times.
+export function isIosBrowserTab() {
+  try {
+    if (isInstalledApp()) return false;
+    var ua = navigator.userAgent || '';
+    var ios = /iphone|ipad|ipod/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+    if (!ios) return false;
+    var standalone = navigator.standalone === true
+      || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    return !standalone;
+  } catch (e) { return false; }
+}

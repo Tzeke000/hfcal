@@ -458,6 +458,65 @@ describe('optional user list (v1.66)', { skip: SKIP, concurrency: 1 }, () => {
   });
 });
 
+describe('user list asked once (v1.68)', { skip: SKIP, concurrency: 1 }, () => {
+  // From the author's Sheet: the same people sent two and three times, all
+  // from iPhones. iOS keeps a Safari tab and the Home Screen app apart (and
+  // Safari wipes a site's storage after about a week), so "already answered"
+  // did not stick. Asked only in the Home Screen app now, plus a way to say
+  // "already on the list".
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+  async function iphone(standalone, posts) {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, userAgent: IPHONE });
+    if (standalone) await ctx.addInitScript(() => { Object.defineProperty(navigator, 'standalone', { get: () => true }); });
+    const page = await ctx.newPage();
+    page.errors = [];
+    page.on('pageerror', e => page.errors.push(String(e)));
+    await page.route('**/__roster-test', route => { posts.push(route.request().postData()); route.fulfill({ status: 200, body: '' }); });
+    await page.goto(BASE_URL + '?roster=test', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('button:has-text("CALCULATE")');
+    await page.waitForTimeout(500);
+    return page;
+  }
+
+  test('an iPhone Safari tab is not asked unprompted, and HELP says to answer in the Home Screen app', async () => {
+    const posts = [];
+    const page = await iphone(false, posts);
+    assert.equal(await page.locator('[data-roster-prompt]').count(), 0, 'asked in a Safari tab');
+    await page.evaluate(() => document.querySelector('[data-tab-btn="help"]').click());
+    assert.match(await page.locator('[data-roster-help]').innerText(), /add the app to your Home Screen first/);
+    await page.locator('[data-roster-help]').getByRole('button', { name: 'ADD MYSELF' }).click();
+    await page.locator('[data-roster-prompt]').waitFor({ timeout: 3000 });
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  test('the iPhone Home Screen app is asked', async () => {
+    const posts = [];
+    const page = await iphone(true, posts);
+    await page.locator('[data-roster-prompt]').waitFor({ timeout: 5000 });
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  test("I'M ALREADY ON THE LIST closes it for good and sends nothing", async () => {
+    const posts = [];
+    const page = await iphone(true, posts);
+    const card = page.locator('[data-roster-prompt]');
+    await card.waitFor({ timeout: 5000 });
+    await card.getByRole('button', { name: "I'M ALREADY ON THE LIST" }).click();
+    assert.equal(await card.count(), 0);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('button:has-text("CALCULATE")');
+    await page.waitForTimeout(500);
+    assert.equal(await page.locator('[data-roster-prompt]').count(), 0, 'asked again');
+    assert.equal(posts.length, 0, 'sent a row');
+    await page.evaluate(() => document.querySelector('[data-tab-btn="help"]').click());
+    assert.match(await page.locator('[data-roster-help]').innerText(), /already on the list/);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+});
+
 describe('count.html — who is using it (v1.67)', { skip: SKIP, concurrency: 1 }, () => {
   async function countPage(csv) {
     const page = await newPage(browser);

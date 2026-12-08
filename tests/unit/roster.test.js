@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ROSTER_CONFIG, ROSTER_FIELDS, ROSTER_KEY, cleanEntry, isEmptyEntry, encodeRoster, sendRoster, skipRoster,
-  flushRoster, loadRoster, shouldAskRoster, isRosterConfigured,
+  flushRoster, loadRoster, shouldAskRoster, isRosterConfigured, markAlreadyOnList,
 } from '../../src/lib/roster.js';
 
 const CFG = { formAction: 'https://docs.google.com/forms/d/e/X/formResponse',
@@ -94,4 +94,16 @@ test('roster: the live form is https and gets exactly its five questions', funct
   const body = encodeRoster({ name: 'Smith', rank: 'Cpl', unit: '8th Comm Bn', mos: '0621' }, META, ROSTER_CONFIG);
   assert.deepEqual([...body.keys()].length, 5, 'the form has five questions: Name, Rank, Unit, MOS, Platform');
   assert.equal(body.get(ROSTER_CONFIG.fields.platform), 'Android app');
+});
+
+test('roster: "already on the list" is remembered, sends nothing, and is not asked again', async function() {
+  await withStorage(async () => {
+    let calls = 0;
+    global.fetch = () => { calls += 1; return Promise.resolve({}); };
+    markAlreadyOnList();
+    assert.equal(loadRoster().state, 'already');
+    assert.equal(shouldAskRoster(CFG), false);
+    assert.equal(await flushRoster(CFG), 'already');
+    assert.equal(calls, 0);
+  });
 });

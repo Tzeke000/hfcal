@@ -3930,6 +3930,40 @@ that a name in such a link never reaches the page text.
 87 browser tests (×2 bases in CI), the Android device checks, lint clean,
 Python mirror exact.
 
+## Part 60 — The user list, asked once (v1.68.0)
+
+**From the author's Sheet, three weeks in:** 9 real rows from 6 people, all
+on iPhones. One person appears twice, 66 seconds apart and identical. Another
+appears three times: once, then twice six days later, two minutes apart with
+the unit corrected. The cause is the platform. iOS gives a Safari tab and the
+app added to the Home Screen separate storage, so an answer given in Safari
+is invisible to the Home Screen app opened a minute later. Safari also clears
+a website's storage after about a week without a visit; the Home Screen app's
+storage is exempt.
+
+**Fixes.** In an iPhone Safari tab the card is no longer shown unprompted.
+It is asked in the Home Screen app, where the answer sticks, and HELP → User
+List in Safari says so and still lets anyone add themselves. The card has a
+third choice, I'M ALREADY ON THE LIST, which is remembered and sends nothing.
+On the author's side, the counts are duplicate-proof: a People tab keeps one
+row per person (by name and rank, case and spaces ignored, latest entry
+wins), and the Summary counts are taken from it. The raw responses keep
+every row. Entries with no name are never merged.
+
+**What cannot be fixed.** The app cannot check whether someone is already on
+the list without reading the author's private Sheet, and a public app that
+can read it would expose it. Someone on two phones can still send twice; the
+People tab makes that harmless to the counts.
+
+**Tests.** Browser: an iPhone Safari tab is not asked, HELP points to the
+Home Screen app and ADD MYSELF still opens the card; the iPhone Home Screen
+app is asked; ALREADY ON THE LIST closes it for good with nothing posted.
+Mutation-checked: without the Safari rule, its test fails. Unit: the
+"already" state is remembered and never posts.
+
+369 unit tests, 90 browser tests (×2 bases in CI), the Android device checks,
+lint clean, Python mirror exact.
+
 ## Limitations
 
 - **Accuracy figures before Part 14 were measured on sets overlapping the

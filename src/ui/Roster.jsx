@@ -7,8 +7,8 @@
 
 import { useState, useEffect } from 'react';
 import { T } from './theme.js';
-import { RANKS, shouldAskRoster, isRosterConfigured, loadRoster, sendRoster, skipRoster, flushRoster } from '../lib/roster.js';
-import { platformLabel } from '../lib/platform.js';
+import { RANKS, shouldAskRoster, isRosterConfigured, loadRoster, sendRoster, skipRoster, flushRoster, markAlreadyOnList } from '../lib/roster.js';
+import { platformLabel, isIosBrowserTab } from '../lib/platform.js';
 import { loadVersionsSeen } from '../lib/versionsSeen.js';
 
 var OPEN_EVENT = 'hfcalc-roster-open';
@@ -23,7 +23,11 @@ function firstOpened() {
 }
 
 export function RosterPrompt({ appVersion }) {
-  var [open, setOpen] = useState(function() { return shouldAskRoster(); });
+  // Never asked unprompted in an iPhone Safari tab (v1.68): an answer kept
+  // there is invisible to the Home Screen app and can be wiped by Safari, so
+  // the same person was asked — and sent — two and three times. Asked in the
+  // Home Screen app, where it sticks; HELP → User List still works anywhere.
+  var [open, setOpen] = useState(function() { return shouldAskRoster() && !isIosBrowserTab(); });
   var [f, setF] = useState({ name: '', rank: '', unit: '', mos: '' });
   var [busy, setBusy] = useState(false);
 
@@ -41,6 +45,7 @@ export function RosterPrompt({ appVersion }) {
 
   function set(k) { return function(e) { var v = e.target.value; setF(function(cur) { var n = Object.assign({}, cur); n[k] = v; return n; }); }; }
   function skip() { skipRoster(); setOpen(false); announce(); }
+  function already() { markAlreadyOnList(); setOpen(false); announce(); }
   function send() {
     if (busy) return;
     setBusy(true);
@@ -87,6 +92,10 @@ export function RosterPrompt({ appVersion }) {
           style={{ width: '100%', marginTop: 10, background: 'transparent', color: T.textPrim, border: '2px solid ' + T.borderHi, borderRadius: 8, padding: '12px 0', fontSize: '0.8rem', fontWeight: 800, letterSpacing: '0.08em', cursor: 'pointer' }}>
           SKIP — STAY ANONYMOUS
         </button>
+        <button onClick={already}
+          style={{ width: '100%', marginTop: 8, background: 'transparent', color: T.textSec, border: 'none', padding: '8px 0', fontSize: '0.74rem', fontWeight: 700, letterSpacing: '0.06em', cursor: 'pointer', textDecoration: 'underline' }}>
+          I'M ALREADY ON THE LIST
+        </button>
       </div>
     </div>
   );
@@ -102,8 +111,11 @@ export function RosterHelpCard() {
   }, []);
   if (!isRosterConfigured()) return null;
 
-  var status = !rec ? 'Not answered yet.'
+  var status = !rec ? (isIosBrowserTab()
+        ? 'Not answered yet. On iPhone, add the app to your Home Screen first and answer there — an answer given in a Safari tab can be forgotten.'
+        : 'Not answered yet.')
     : rec.state === 'sent' ? 'You are on the list. To be taken off, tell the author.'
+    : rec.state === 'already' ? 'Marked as already on the list — nothing sent from here.'
     : rec.state === 'pending' ? 'Filled in — waiting for signal to send.'
     : 'You skipped this. You can add yourself any time.';
   return (

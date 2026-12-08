@@ -11,6 +11,13 @@
 
 export const CHANGELOG = [
   {
+    version: '1.68.0', date: '2026-12-08', title: 'Asked once',
+    notes: [
+      'The user-list card no longer asks the same person again. On iPhone it appears in the Home Screen app, not in a Safari tab. iPhone keeps the two apart, and Safari can forget an answer after a week.',
+      'New on the card: I\u2019M ALREADY ON THE LIST, for anyone who answered on another phone or in Safari.',
+    ],
+  },
+  {
     version: '1.67.0', date: '2026-11-12', title: 'Optional user list',
     notes: [
       'On first open: \u201cWho\u2019s using the app?\u201d \u2014 name, rank, unit and MOS, every box optional, sent once so the author can see which units and MOSs use it.',
