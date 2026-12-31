@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   parseFluxPayload, parseKIndexPayload,
   interpretSFI, interpretKp, spaceWxAdvice,
+  mergeReading, usableReading, ageLabel, SFI_USABLE_MS, KP_USABLE_MS,
 } from '../../src/lib/spacewx.js';
 
 test('parseFluxPayload: SWPC summary object form', function() {
@@ -105,4 +106,41 @@ test('interpretKp reports UNKNOWN and not-degraded on a bad reading', function()
     assert.equal(r.label, 'UNKNOWN', 'Kp ' + bad + ' misread');
     assert.equal(r.degraded, false, 'a missing Kp must not read as degraded');
   }
+});
+
+// Captured from the live feeds on 2026-12-29/30. The flux feed had changed
+// shape and every reading was silently thrown away (v1.69).
+test('the live NOAA payloads parse', function() {
+  assert.equal(parseFluxPayload([{ flux: 111, time_tag: '2026-12-29T20:00:00' }]).sfi, 111);
+  assert.equal(parseFluxPayload([{ flux: 90, time_tag: 'a' }, { flux: 111, time_tag: 'b' }]).sfi, 111, 'newest last');
+  assert.equal(parseKIndexPayload([{ time_tag: '2026-12-30T09:00:00', Kp: 4.00, a_running: 27, station_count: 8 }]).kp, 4);
+  assert.equal(parseFluxPayload([{ nothing: 1 }]), null);
+  assert.equal(parseFluxPayload([null]), null);
+});
+
+test('a reading never borrows the other one\u2019s freshness', function() {
+  const H = 3600e3, now = 1.8e12;
+  const first = mergeReading(null, { sfi: 111 }, { kp: 2 }, now - 20 * 24 * H);
+  const second = mergeReading(first, null, { kp: 5 }, now);      // flux feed down
+  const u = usableReading(second, now);
+  assert.equal(u.sfi, 111);
+  assert.equal(ageLabel(u.sfiAt, now), '20 DAYS OLD');
+  assert.equal(ageLabel(u.kpAt, now), 'LIVE');
+});
+
+test('old readings expire: flux after a solar rotation, Kp after 12 hours', function() {
+  const now = 1.8e12;
+  const r = mergeReading(null, { sfi: 180 }, { kp: 8 }, now - KP_USABLE_MS - 1);
+  assert.equal(usableReading(r, now).kp, null, 'a past storm must not close paths now');
+  assert.equal(usableReading(r, now).sfi, 180);
+  const o = mergeReading(null, { sfi: 180 }, null, now - SFI_USABLE_MS - 1);
+  assert.equal(usableReading(o, now).sfi, null);
+});
+
+test('a flux stored before v1.69 is not trusted: its timestamp was refreshed by Kp', function() {
+  const now = 1.8e12;
+  const u = usableReading({ sfi: 85, kp: 3, fetchedAt: now - 1000 }, now);
+  assert.equal(u.sfi, null);
+  assert.equal(u.kp, 3);
+  for (const junk of [null, 5, 'x', {}, { sfi: 'a', v: 2 }]) assert.equal(usableReading(junk, now).sfi, null);
 });

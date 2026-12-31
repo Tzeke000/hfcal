@@ -55,6 +55,8 @@ CELLS = 300                       # per chunk side -> 2 arc-minutes
 STEP = CHUNK_DEG / CELLS
 MERC_MAX_LAT = 85.0511287798
 AMERICAS_EAST_LON = -30           # chunks with lon0 < this are 'americas'
+SPIKES = {'pixels': 0}             # bad source pixels removed, reported at the end
+CEILING = {}                       # coarse neighbourhood maxima, for despike()
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from build_elevation_grid import encode_elev, decode_elev, rle_zero, fetch  # noqa: E402
@@ -128,6 +130,73 @@ def tiles_for(lat0, lat1, lon0, lon1, cmax):
     return keep
 
 
+def despike(a, ceiling=None):
+    """Remove false peaks from a source tile (v1.69). Returns (tile, count).
+
+    The source carries bad pixels: 3,096 m in San Diego harbour beside
+    neighbours of 2 m, 380 m on the coastal plain near Cherry Point, a strip of
+    20,000 m noise in the sea off Yemen. A cell keeps its highest pixel, so each
+    one became a mountain that switched short shots to NVIS.
+
+    1. Higher than Everest is noise, and so is what surrounds it.
+    2. A LONE pixel: 200 m above its SECOND-highest neighbour and more than 3x
+       the spread of the others. A real summit has shoulders at ~0.5 km a
+       pixel; even the Matterhorn and Shiprock do.
+    3. A CLUMP of up to about six, which on its own can look like a volcanic
+       neck (Uluru does). So only where `ceiling`, the coarse global grid's
+       highest point for 40 km around and an independent reading at another
+       zoom, is beaten by 400 m as well; and it must stand 250 m above the
+       ring around it by more than 5x that ring's own relief, or beat
+       the ceiling by 700 m.
+    """
+    n0 = 0
+    if (a > 8860).any():
+        m = a > 8860
+        for _ in range(4):
+            p = np.pad(m, 1)
+            m = p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+        n0 = int(m.sum())
+        a = np.where(m, 0.0, a)
+    h, w = a.shape
+    p = np.pad(a, 1, mode='reflect')
+    nb = np.stack([p[1 + j:1 + j + h, 1 + i:1 + i + w]
+                   for j in (-1, 0, 1) for i in (-1, 0, 1) if j or i])
+    nb.sort(axis=0)
+    second, low = nb[-2], nb[1]
+    bad = (a - second > 200.0) & (a - second > 3.0 * (second - low))
+    a = np.where(bad, second, a)
+    n0 += int(bad.sum())
+    if ceiling is None:
+        return a, n0
+    for d in (3, 5):                      # small clumps, then wider ones
+        # Cheap screen first: only pixels well above eight points d pixels out.
+        p = np.pad(a, d, mode='reflect')
+        out = np.maximum.reduce([p[d + j:d + j + h, d + i:d + i + w]
+                                 for j in (-d, 0, d) for i in (-d, 0, d) if j or i])
+        ys, xs = np.nonzero((a - out > 250.0) & (a - ceiling > 400.0))
+        if not len(ys):
+            continue
+        off = [(j, i) for j in range(-d, d + 1) for i in range(-d, d + 1) if max(abs(j), abs(i)) == d]
+        ring = np.stack([p[ys + d + j, xs + d + i] for j, i in off])
+        ring.sort(axis=0)
+        n, v = len(off), a[ys, xs]
+        ref, lo = ring[-(n // 4)], ring[n // 8]      # upper quartile, low octile
+        hit = (v - ref > 250.0) & ((v - ref > 5.0 * (ref - lo)) | (v - ceiling[ys, xs] > 700.0))
+        a = a.copy()
+        a[ys[hit], xs[hit]] = ref[hit]
+        n0 += int(hit.sum())
+    return a, n0
+
+
+def neighbourhood_max(cmax):
+    """Metres: the highest point of each coarse cell and the eight around it."""
+    m = decode_elev(cmax)
+    q = np.pad(m, ((1, 1), (0, 0)), mode='edge')
+    q = np.concatenate([q[:, -1:], q, q[:, :1]], axis=1)
+    return np.maximum.reduce([q[1 + j:1 + j + m.shape[0], 1 + i:1 + i + m.shape[1]]
+                              for j in (-1, 0, 1) for i in (-1, 0, 1)])
+
+
 def build_chunk(lat0, lon0, cmax, cache, pool):
     lat1, lon1 = lat0 + CHUNK_DEG, lon0 + CHUNK_DEG
     tiles = tiles_for(lat0, lat1, lon0, lon1, cmax)
@@ -140,6 +209,12 @@ def build_chunk(lat0, lon0, cmax, cache, pool):
         lon = (x * 256 + px) / (256 * n) * 360 - 180
         lat = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (y * 256 + px) / (256 * n)))))
         LON, LAT = np.meshgrid(lon, lat)
+        # An empty coarse neighbourhood is a hole in that grid (it has some near
+        # the date line), not proof of sea: it gets no say.
+        nr, nc = cmax.shape
+        top = CEILING['m'][((LAT + 90) * nr / 180).astype(int).clip(0, nr - 1), ((LON + 180) * nc / 360).astype(int) % nc]
+        e, nbad = despike(e, np.where(top > 50, top, 1e9))
+        SPIKES['pixels'] += nbad
         inside = (LAT >= lat0) & (LAT < lat1) & (LON >= lon0) & (LON < lon1)
         if not inside.any():
             continue
@@ -169,6 +244,7 @@ def main():
     cache = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, '.elevation-cache')
     os.makedirs(cache, exist_ok=True)
     cmax = load_coarse()
+    CEILING['m'] = neighbourhood_max(cmax)
     want = []
     for lat0 in range(-60, 90, CHUNK_DEG):
         for lon0 in range(-180, 180, CHUNK_DEG):
@@ -240,6 +316,10 @@ def main():
             ('Denali max',                 lambda: at(63.069, -151.007, 'max'), 5700, 6250),
             ('Aconcagua max',              lambda: at(-32.653, -70.011, 'max'), 6500, 7000),
             ('Pico de Orizaba max',        lambda: at(19.030, -97.268, 'max'), 5200, 5700),
+            # Lone bad source pixels (see despike): both were mountains before.
+            ('San Diego harbour max',      lambda: range_max(32.70, 32.75, -117.25, -117.15), 0, 220),
+            ('NC coastal plain max',       lambda: at(35.92, -76.82, 'max'), 0, 120),
+            ('Shiprock max (a real spire)', lambda: range_max(36.67, 36.70, -108.86, -108.82), 1800, 2250),
             ('MCAS Yuma mean',             lambda: at(32.657, -114.606, 'mean'), 20, 150),
             ('Camp Lejeune mean',          lambda: at(34.65, -77.35, 'mean'), 0, 60),
             ('Kansas mean',                lambda: at(38.0, -98.0, 'mean'), 350, 650),
@@ -249,6 +329,10 @@ def main():
             ('Everest max',                lambda: at(27.988, 86.925, 'max'), 8500, 8900),
             ('Mont Blanc max',             lambda: at(45.833, 6.865, 'max'), 4500, 4850),
             ('Okinawa Yanbaru max',        lambda: range_max(26.70, 26.80, 128.15, 128.30), 400, 560),
+            ('Sydney shore max (3-pixel clump)', lambda: at(-33.98, 151.22, 'max'), 0, 200),
+            ('Off Yemen (noise strip)',    lambda: range_max(14.90, 14.99, 50.60, 51.00), 0, 100),
+            ('Futenma area max',           lambda: range_max(26.10, 26.30, 127.60, 127.95), 100, 300),
+            ('Asuncion Island (real, lone)', lambda: range_max(19.65, 19.72, 145.37, 145.44), 600, 900),
             ('Seoraksan max',              lambda: at(38.119, 128.465, 'max'), 1500, 1750),
         ],
     }
@@ -280,6 +364,7 @@ export const CHUNKS = /*BEGIN*/%s/*END*/;
 """ % (CHUNK_DEG, CELLS, json.dumps(dict(sorted(manifest.items())), separators=(',', ':'))))
     tot = sum(os.path.getsize(os.path.join(ROOT, 'public', 'terrain', r, c + '.bin')) for c, r in manifest.items())
     print('manifest: %d chunks, %.1f MB total' % (len(manifest), tot / 1e6))
+    print('bad source pixels removed: %d' % SPIKES['pixels'])
     return 0
 
 

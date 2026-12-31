@@ -503,6 +503,7 @@ export function pathTerrainAnalysis(lat1, lon1, lat2, lon2, n) {
   var maxElev = 0;
   var condSum = 0;
   var obstacleElevs = []; // elevations of mountain/highland hits
+  var openSea = 0;        // samples BOTH maps call water (v1.69)
 
   pts.forEach(function(p) {
     var t = p.terrain;
@@ -513,6 +514,13 @@ export function pathTerrainAnalysis(lat1, lon1, lat2, lon2, n) {
       obstacleElevs.push({ frac: p.frac, elev: t.elev, name: t.name });
     }
     condSum += Math.log(t.cond);
+    // The coastline map is 1 degree wide a cell, so land near a shore can read
+    // as ocean. Harmless for a takeoff angle; not for a claim that ground wave
+    // reaches 200 km. The elevation data has to show no ground there as well.
+    if (t.type === 'ocean') {
+      var h = elevationGridReady() ? elevMax(p.lat, p.lon) : 0;
+      if (h === null || h === 0) openSea += 1;
+    }
   });
 
   var total = pts.length;
@@ -571,6 +579,7 @@ export function pathTerrainAnalysis(lat1, lon1, lat2, lon2, n) {
     namedBodies:   namedBodies,
     namedMountains:namedMountains,
     oceanFrac:     fracs.ocean || 0,
+    openSeaFrac:   openSea / total,
     landFrac:      (fracs.land || 0) + (fracs.highland || 0) + (fracs.irrigated || 0),
     mountainFrac:  fracs.mountain || 0,
     desertFrac:    fracs.desert || 0,

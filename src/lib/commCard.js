@@ -7,6 +7,8 @@
 // Ezekiel S., USMC. Project signature: HFCALC-AG-EZK-USMC-v1
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { toLengths } from '../physics/antennaMath.js';
+
 var MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
 
 // DDHHMMZ MON YY — the standard military date-time group.
@@ -23,6 +25,25 @@ export function fmtLatLon(lat, lon) {
     return Math.abs(v).toFixed(4) + (v >= 0 ? pos : neg);
   }
   return one(lat, 'N', 'S') + ' ' + one(lon, 'E', 'W');
+}
+
+// What to cut, by antenna (v1.69). The card used to print a dipole's two legs
+// for everything, so a LONG WIRE at 14.2 MHz went out as "TOTAL 32 ft 11 in"
+// when the app's own build steps said 66-132 ft. Worked out here from the
+// frequency and velocity factor, so a shot saved by an older version prints
+// the right lengths too.
+export function cutList(key, freqMHz, vf) {
+  if (!(freqMHz > 0) || !(vf > 0)) return [];
+  var wl = 299.792458 / freqMHz * vf;
+  // The same rounding as the length tables on screen, so the two agree.
+  var len = function(m) { return toLengths(m).ftIn + '  (' + m.toFixed(2) + ' m)'; };
+  switch (key) {
+    case 'longwire': return [['WIRE CUT', len(wl)], ['', 'to ' + len(2 * wl)]];
+    case 'vertical': return [['ELEMENT', len(wl / 4)], ['RADIALS', '4 x ' + len(wl / 4)]];
+    case 'sloper': case 'efhw': return [['WIRE CUT', len(wl / 2)]];
+    case 'delta_loop': return [['LOOP', len(wl * 1.005)], ['SIDE', '3 x ' + len(wl * 1.005 / 3)]];
+    default: return [['EACH LEG', len(wl / 4)], ['TOTAL', len(wl / 2)]];
+  }
 }
 
 // A saved shot → the comm-card text block.
@@ -67,13 +88,19 @@ export function formatCommCard(shot) {
   if (shot.antenna) {
     var a = shot.antenna;
     row('ANTENNA', a.name);
-    if (a.legFtIn) row('EACH LEG', a.legFtIn + (typeof a.legM === 'number' ? '  (' + a.legM.toFixed(2) + ' m)' : ''));
-    if (a.totalFtIn) row('TOTAL', a.totalFtIn + (typeof a.totalM === 'number' ? '  (' + a.totalM.toFixed(2) + ' m)' : ''));
+    var cuts = cutList(a.key, shot.freqMHz, shot.vf);
+    if (cuts.length) cuts.forEach(function(c) { row(c[0], c[1]); });
+    else {
+      if (a.legFtIn) row('EACH LEG', a.legFtIn + (typeof a.legM === 'number' ? '  (' + a.legM.toFixed(2) + ' m)' : ''));
+      if (a.totalFtIn) row('TOTAL', a.totalFtIn + (typeof a.totalM === 'number' ? '  (' + a.totalM.toFixed(2) + ' m)' : ''));
+    }
+    if (a.hang) row('HANG AT', a.hang);
     if (typeof a.apexFt === 'number') {
       row('APEX', a.apexFt.toFixed(0) + ' ft (' + a.apexM.toFixed(1) + ' m)'
         + (a.feasible === false ? '  [buildable max]' : ''));
     }
-    if (typeof shot.legEndM === 'number') {
+    // Only an inverted-V has leg ends near the ground.
+    if (typeof shot.legEndM === 'number' && (!a.key || a.key === 'invertedv')) {
       row('LEG ENDS', (shot.legEndM / 0.0254).toFixed(1) + ' in above ground');
     }
   }

@@ -3964,6 +3964,98 @@ Mutation-checked: without the Safari rule, its test fails. Unit: the
 369 unit tests, 90 browser tests (×2 bases in CI), the Android device checks,
 lint clean, Python mirror exact.
 
+## Part 61 — Wrong answers up close, a dead solar feed, and hills that were not there (v1.69.0)
+
+A review of the whole app: two independent passes, one running the physics and
+advice against awkward inputs, one driving the screens, with every serious
+claim reproduced a second time before it was believed. One claim did not
+survive that (the SOI list was reported as ranking the worst frequency first;
+it only left equally good ones in the order typed).
+
+**The solar feed was dead.** NOAA's 10.7 cm flux now arrives as
+`[{"flux":111,"time_tag":...}]`. The parser knew an object and a table, so it
+returned null and the app fell back to SSN 70 without a word. Worse, flux and
+Kp shared one timestamp, so on a phone with an older reading each new Kp
+re-stamped the old flux: a 90-day-old value showed "LIVE", giving a MUF of
+16.5 MHz where the real sun gave 22. The live payloads are now test fixtures.
+Each reading carries its own age, and expires: flux after 27 days (one solar
+rotation), Kp after 12 hours, because a past storm was still closing paths. A
+flux stored by an older version is dropped, since its date cannot be trusted.
+
+**Ground wave.** The app told every shot under 80 km to use a low horizontal
+wire, broadside. NEC2 models (manpack whips and wires over Sommerfeld ground,
+5 MHz, matched at both ends, 20 W, about 127 dB to work with):
+
+| Link | 15 km | 30 km |
+|---|---|---|
+| whip to whip, average land | 119 dB | 131 dB |
+| whip to a 5 ft wire, end-on | 126 | 138 |
+| whip to a 5 ft wire, broadside (the old advice) | 205 | 223 |
+| 5 ft wire to 5 ft wire, broadside | 154 | 167 |
+| whip to whip, sea water | 68 | 74 |
+
+MCRP 3-40.3C says the ground "shorts out" horizontal fields, and the ITU
+ground-wave handbook says horizontally polarized surface waves have "little or
+no practical worth" (both quoted from search excerpts; the PDFs were not
+reachable to check page numbers). So: vertical at BOTH ends; a wire only as a
+fallback, with its END toward the other station. Range now follows the ground:
+30 km on average land (FM 24-18's figure for manpack sets; it calls 80 km the
+ideal ceiling), 10 to 50 km as conductivity varies, and 200 km only where the
+coastline map AND the elevation data both show open sea, because the 1-degree
+coastline map alone calls some coastal land ocean. MUF and LUF verdicts are no
+longer given on a ground-wave shot, and such a shot scores neither way in the
+truth log. The sea range is a flat-earth estimate held well below what the
+model gives, and nothing here has been measured on the air.
+
+**NVIS height.** "3-6 ft (0.05-0.15 wavelength)" contradicted itself: that is
+0.02-0.05 at 7 MHz, and the model put a 5 ft wire 13 dB below one at an eighth
+wave, straight up. Now 0.1-0.25 of a wavelength (FM 24-18 App. M), in feet for
+the frequency in use. This matters more now that 30-80 km shots go to NVIS.
+
+**Fake hills.** The elevation source holds bad pixels: 3,096 m in San Diego
+harbour beside neighbours of 2 m, so a 14 km shot across the bay was sent to
+NVIS over "high ground 3030 m above you". The terrain was rebuilt from source
+with the bad pixels removed. 9,878 bad
+pixels went, 2,439 cells of the map dropped by 300 m or more (Quantico had nine
+within 150 km; Futenma, Iwakuni, Beaufort and Darwin had them too), 0.016% of
+cells changed and none rose. The rule was tuned
+against 43 real isolated summits (Shiprock, Uluru, Devils Tower, Gibraltar,
+the Matterhorn, Asuncion Island...) and lowers none of them. The coarse grid
+had the same fault and, near the date line, holes that made the Aleutians and
+New Zealand's East Cape sea level; it now defers to the fine layer where the
+two flatly disagree (497 false peaks lowered, 300 holes filled). Both San Diego and a coastal North Carolina cell are
+permanent gates in the build.
+
+**Other wrong answers.** Ocean and chordal adjustments ran after ridge
+clearance and undid it (Kona to Pendleton: a ridge needing 13.4 degrees, final
+angle 7.3); clearance is now a floor. The comm card printed a dipole's legs for
+every antenna, so a long wire went out as 32 ft 11 in instead of 66-132 ft;
+lengths now come from the antenna, for shots saved by older versions too. The
+delta loop's feed points had their polarizations swapped. The inverted-V text
+asked for legs at 90 minus the takeoff angle, contradicting its own card.
+Spaced MGRS grids from 0 to 8 N were refused (the band letter N was stripped
+as a northing mark); unequal digit groups, impossible zones and minutes over 59
+were accepted, some landing 74 km off.
+
+**Night mode was never red.** Since v1.43 a grayscale filter ran after the red
+layer and removed it: brightest pixel 58 of 255, all of it grey. Part 54 said
+the header and tabs "stay red-on-black" on the strength of a style check. The
+filter is gone and the test now reads the colours off a screenshot. Judged in
+Chromium only; not yet seen on an iPhone.
+
+**Data and state.** UPDATE NOW deleted the stored app before the new one had
+arrived; it now waits for the complete new version and otherwise changes
+nothing. Two open copies overwrote each other's shots, truth log and SOI list;
+every change now starts from what is stored. The month follows the calendar
+unless picked, and a link's month and power no longer carry into the next plan.
+Frequency, power, wire and leg height are remembered.
+
+**Added: saved sites.** Name a location once, pick it for either station. Kept
+on the device, never sent, cleared with CLEAR SAVED DATA.
+
+385 unit tests, 102 browser tests (×2 bases in CI), the Android device checks,
+lint clean, Python mirror exact.
+
 ## Limitations
 
 - **Accuracy figures before Part 14 were measured on sets overlapping the

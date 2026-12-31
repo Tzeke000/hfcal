@@ -38,7 +38,7 @@ test('formatCommCard: contains every operationally required field', function() {
    '770.4 km', '90.4 deg E', '11.104 MHz', 'SINGLE-HOP', '~41 deg',
    '(you -> target)', 'BACK AZ', '274.9 deg W', '(target -> you)',
    'SET MAG', '101 deg on compass', '(var 10.6 W)',
-   'STAINLESS 14 AWG', 'VF 0.890', 'INVERTED-V DIPOLE', '19 ft 8 in',
+   'STAINLESS 14 AWG', 'VF 0.890', 'INVERTED-V DIPOLE', '19 ft 9 in',
    '39 ft 5 in', '5.5 - 15.7 MHz', '13.4 MHz', 'HFCALC-AG-EZK-USMC-v1',
   ].forEach(function(frag) {
     assert.ok(t.indexOf(frag) !== -1, 'missing: ' + frag);
@@ -207,4 +207,20 @@ test('shareUrl rejects nonsense power and month rather than encoding them', func
   const u = new URL(shareUrl({ freqCheck: { txWatts: -5, month: 13 } }));
   assert.equal(u.searchParams.get('watts'), null);
   assert.equal(u.searchParams.get('month'), null);
+});
+
+// ── v1.69: the lengths belong to the antenna on the card ─────────────────────
+test('formatCommCard: each antenna gets its own cut list', function() {
+  const card = (key, extra) => formatCommCard({ ...SHOT, freqMHz: 14.2, vf: 0.95, ...extra,
+    antenna: { name: key, key, legFtIn: '16 ft 5 in', legM: 5.01, totalFtIn: '32 ft 11 in', totalM: 10.03 } });
+  const lw = card('longwire');
+  // What went out before: a dipole's 32 ft 11 in for a wire meant to be 66-132 ft.
+  assert.ok(!/EACH LEG|32 ft 11 in|LEG ENDS/.test(lw), lw);
+  assert.match(lw, /WIRE CUT 65 ft 10 in {2}\(20\.06 m\)/);
+  assert.match(lw, /to 131 ft 7 in/);
+  assert.match(card('vertical'), /ELEMENT {2}16 ft 5 in[^\n]*\nRADIALS {2}4 x 16 ft 5 in/);
+  assert.match(card('sloper'), /WIRE CUT 32 ft 11 in/);
+  assert.match(card('delta_loop'), /LOOP[^\n]*66 ft/);
+  assert.match(card('invertedv'), /EACH LEG 16 ft 5 in[\s\S]*TOTAL {4}32 ft 11 in[\s\S]*LEG ENDS/);
+  assert.ok(!/LEG ENDS/.test(card('nvis_dipole')), 'an NVIS wire hangs well up; 3 in is another antenna\u2019s number');
 });

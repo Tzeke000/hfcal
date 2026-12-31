@@ -16,6 +16,7 @@ import {
   maxHopKm,
   interpolatePath, reflectionPoints,
   terrainMaskAdvice, NVIS_MAX_KM,
+  groundWaveReachKm,
 } from '../../src/physics/propagation.js';
 
 function approx(actual, expected, tol, msg) {
@@ -78,8 +79,10 @@ test('geodesics: zero distance and symmetry', function() {
 // ── zones & cardinals ────────────────────────────────────────────────────────
 
 test('propagationZone boundaries', function() {
-  assert.equal(propagationZone(79), 'groundwave');
-  assert.equal(propagationZone(80), 'nvis');
+  // 30 km since v1.69, not 80: FM 24-18 gives 30 km for manpack sets and calls
+  // 80 the ideal ceiling. The ground under the path moves it (tests below).
+  assert.equal(propagationZone(29), 'groundwave');
+  assert.equal(propagationZone(30), 'nvis');
   assert.equal(propagationZone(499), 'nvis');
   assert.equal(propagationZone(500), 'singlehop');
   assert.equal(propagationZone(1999), 'singlehop');
@@ -551,7 +554,7 @@ test('a ridge between the stations calls for NVIS, not ground wave', function() 
   assert.equal(advice.name, 'Test Ridge');
   // And the app's own zone function still says groundwave on distance alone —
   // which is exactly why the terrain check has to exist.
-  assert.equal(propagationZone(48), 'groundwave');
+  assert.equal(propagationZone(28), 'groundwave');
 });
 
 test('an obstacle beyond the far station is not masking', function() {
@@ -571,4 +574,29 @@ test('NVIS is not offered when the path is too long for it to reach', function()
 test('open ground is left alone', function() {
   assert.equal(terrainMaskAdvice(48, { nearObstacle: null }), null);
   assert.equal(terrainMaskAdvice(48, null), null);
+});
+
+// ── v1.69: ground-wave range follows the ground ─────────────────────────────
+test('ground-wave reach: short on dry land, 30 km on average land, far over sea', function() {
+  const land = c => ({ oceanFrac: 0, condMSm: c });
+  assert.equal(groundWaveReachKm(land(3), 5), 30);
+  assert.ok(groundWaveReachKm(land(0.3), 5) >= 10 && groundWaveReachKm(land(0.3), 5) < 12, 'dry ground');
+  assert.equal(groundWaveReachKm(land(30), 5), 50, 'good ground is capped');
+  assert.equal(groundWaveReachKm({ openSeaFrac: 0.95, condMSm: 4000 }, 5), 200);
+  assert.equal(groundWaveReachKm({ openSeaFrac: 0.95, condMSm: 4000 }, 21), 100);
+  // A half-sea path must not be given sea range: the land leg decides it.
+  assert.ok(groundWaveReachKm({ openSeaFrac: 0.5, oceanFrac: 1, condMSm: 4000 }, 5) <= 50, 'a coastline-map ocean alone is not enough');
+  assert.equal(propagationZone(150, { openSeaFrac: 0.95, condMSm: 4000 }, 5), 'groundwave');
+  assert.equal(propagationZone(60, land(3), 5), 'nvis');
+});
+
+// Kona to Pendleton: a ridge needing 13.4 degrees, 94% ocean, chordal.
+test('ocean and chordal adjustments never undo ridge clearance', function() {
+  const terrain = { oceanFrac: 0.94, mountainFrac: 0, desertFrac: 0, txElevM: 0,
+    nearObstacle: { name: 'Hualalai', reliefM: 1620, distKm: 8, subtendedDeg: 11.4 } };
+  const r = calcTakeoffAngle(3900, 14.2, 360, terrain, { fullDistKm: 3900, hops: 1 });
+  assert.ok(r.finalDeg >= 13.4, 'ended at ' + r.finalDeg + ', below the ridge it says it cleared');
+  // and with nothing in the way the ocean term still lowers the angle
+  const open = calcTakeoffAngle(2000, 7, 360, { oceanFrac: 0.94 }, { fullDistKm: 2000, hops: 1 });
+  assert.ok(open.finalDeg < open.baseDeg);
 });

@@ -228,3 +228,13 @@ export function apexHeightPlan(params) {
     hops: hops,
   };
 }
+
+// How high to hang an NVIS wire, ft: 0.1 to 0.25 wavelength (FM 24-18 App. M),
+// from the FREE-SPACE wavelength — height is a distance to the ground, not a
+// length of wire, so velocity factor does not apply. The app used to say
+// "3-6 ft (0.05-0.15 wl)", which is 0.02-0.05 wl at 7 MHz; a NEC2 model of a
+// 5 ft wire radiated 13 dB less straight up than one at an eighth wave.
+export function nvisHeightFt(freqMHz) {
+  var wlFt = 299.792458 / freqMHz * FT_PER_M;
+  return { lo: Math.max(8, Math.round(0.1 * wlFt)), hi: Math.max(10, Math.round(0.25 * wlFt)) };
+}

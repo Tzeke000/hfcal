@@ -949,7 +949,9 @@ export function rankAssignedFrequencies(params, freqs, fromUtcHour) {
       var rx = rank[x.verdict && x.verdict.code] != null ? rank[x.verdict.code] : 9;
       var ry = rank[y.verdict && y.verdict.code] != null ? rank[y.verdict.code] : 9;
       if (rx !== ry) return rx - ry;
-      return y.fot - x.fot;                 // among equal verdicts, higher FOT margin first
+      // Among equal verdicts, nearest the FOT first. (FOT belongs to the path,
+      // so comparing it with itself always tied and left the typed order.)
+      return Math.abs(x.freqMHz - x.fot) - Math.abs(y.freqMHz - y.fot);
     }
     if (x.usableNow !== y.usableNow) return x.usableNow ? -1 : 1;
     // both closed now: sooner-opening first, never-opening last

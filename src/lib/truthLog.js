@@ -164,6 +164,8 @@ export function persistTruth(list) {
 // agrees. Returns 'hit' | 'miss' | 'unknown'.
 export function scoreEntry(e) {
   if (!e || !e.predicted || !e.predicted.verdict) return 'unknown';
+  // Ground wave never tests the MUF/LUF model, so it scores neither way.
+  if (/^GROUND WAVE/i.test(e.predicted.verdict)) return 'unknown';
   var predictedWorkable = !/ABOVE MUF|BELOW LUF|CLOSED/i.test(e.predicted.verdict);
   var actuallyWorked = e.outcome === 'worked';
   return predictedWorkable === actuallyWorked ? 'hit' : 'miss';

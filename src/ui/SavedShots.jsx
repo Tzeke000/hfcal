@@ -16,6 +16,7 @@ import QRCode from 'qrcode';
 import { Share } from '@capacitor/share';
 import { Clipboard } from '@capacitor/clipboard';
 import { shareBase, isNativeApp } from '../lib/platform.js';
+import { useStoredList } from '../lib/storedList.js';
 
 // ── SAVED SHOTS ───────────────────────────────────────────────────────────────
 // Field workflow: you plan several links in a day. Save each one, export any
@@ -162,7 +163,8 @@ export function ExportTextBox() {
 }
 
 export function SavedShots({ currentShot, onRecalc, onClearStored }) {
-  var [shots, setShots] = useState(loadShots);
+  // Shared with any other open copy of the app — see src/lib/storedList.js.
+  var [shots, setShots, persistFailed] = useStoredList(SHOTS_KEY, loadShots, persistShots);
   var [open, setOpen] = useState(false);
   var [flash, setFlash] = useState(null);
   // QR of the current plan's share URL — scanning it opens the calculator
@@ -189,13 +191,6 @@ export function SavedShots({ currentShot, onRecalc, onClearStored }) {
             function() { if (alive) setQrData({ src: null, url: url }); });
     return function() { alive = false; };
   }, [qrUrl]);
-
-  // Persist as a effect of the list changing, never alongside each setState.
-  // Writing inside the click handlers meant a handler working from a stale
-  // closure could persist an out-of-date list — which is how deleting one
-  // shot could resurrect an earlier one.
-  var [persistFailed, setPersistFailed] = useState(false);
-  useEffect(function() { setPersistFailed(!persistShots(shots)); }, [shots]);
 
   function note(msg) {
     setFlash(msg);
@@ -342,13 +337,13 @@ export function SavedShots({ currentShot, onRecalc, onClearStored }) {
           </div>
           <button
             onClick={function() {
-              setShots([]);
+              setShots(function() { return []; });
               clearCachedLocs();
               if (onClearStored) onClearStored();
               note('CLEARED');
             }}
             style={{ ...btn, background: 'transparent', color: T.warn, borderColor: T.border, marginTop: 10, width: '100%', padding: '8px 0' }}>
-            CLEAR SAVED DATA (SHOTS + REMEMBERED LOCATIONS)
+            CLEAR SAVED DATA (SHOTS, SITES, LOCATIONS, SETTINGS)
           </button>
         </div>
       )}

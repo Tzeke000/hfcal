@@ -13,6 +13,7 @@ import { useState, useEffect } from 'react';
 import { T } from './theme.js';
 import { HOP } from '../physics/propagation.js';
 import { rankAssignedFrequencies } from '../physics/freqAdvisor.js';
+import { useStoredList } from '../lib/storedList.js';
 
 var SOI_KEY = 'hfcalc_soi_v1';
 
@@ -24,15 +25,15 @@ function loadSoi() {
   } catch (e) { return []; }
 }
 
-export function SoiPanel({ results, pathCtx, month, txWatts, cachedSFI, cachedKp }) {
+function persistSoi(list) {
+  try { localStorage.setItem(SOI_KEY, JSON.stringify(list)); return true; } catch (e) { return false; }
+}
+
+export function SoiPanel({ isGroundWave, results, pathCtx, month, txWatts, cachedSFI, cachedKp }) {
   var [open, setOpen] = useState(false);
-  var [freqs, setFreqs] = useState(loadSoi);
+  var [freqs, setFreqs] = useStoredList(SOI_KEY, loadSoi, persistSoi);
   var [entry, setEntry] = useState('');
   var [tick, setTick] = useState(0);
-
-  useEffect(function() {
-    try { localStorage.setItem(SOI_KEY, JSON.stringify(freqs)); } catch (e) { /* ignore */ }
-  }, [freqs]);
 
   // Re-rank on the wall clock while open, since "now" moves.
   useEffect(function() {
@@ -120,6 +121,12 @@ export function SoiPanel({ results, pathCtx, month, txWatts, cachedSFI, cachedKp
 
           {freqs.length > 0 && !ranked && (
             <div style={{ color: T.textMute, fontSize: '0.74rem' }}>Run a calculation to rank these for the path.</div>
+          )}
+
+          {ranked && isGroundWave && (
+            <div style={{ color: T.textBody, fontSize: '0.74rem', lineHeight: 1.5, marginBottom: 8 }}>
+              This shot is short enough for ground wave, which these limits do not apply to: use your lowest assigned frequency from 2 MHz up. The list below is for switching to NVIS.
+            </div>
           )}
 
           {ranked && ranked.map(function(r) {

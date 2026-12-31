@@ -132,3 +132,22 @@ test('an offline chunk fetch fails quietly and can be retried', async function()
     assert.equal(called, 1);
   } finally { delete global.fetch; uninstallChunks(); }
 });
+
+// v1.69: the source data holds bad pixels, and each became a mountain. San
+// Diego harbour read 3,080 m and sent a 14 km shot across the bay to NVIS.
+test('flat places near bases are flat, and real peaks still stand', function() {
+  const flat = [['San Diego harbour', 32.717, -117.183], ['coastal North Carolina', 35.92, -76.82],
+    ['Sydney shore', -33.98, 151.22], ['sea off Darwin', -11.82, 130.18], ['sea off Yemen', 14.98, 50.75]];
+  for (const [name, la, lo] of flat) {
+    load(chunkIdFor(la, lo));
+    assert.ok(elevMax(la, lo) < 250, name + ' reads ' + elevMax(la, lo) + ' m');
+  }
+  for (const [name, la, lo, least] of [['Shiprock', 36.6875, -108.81, 1800], ['Asuncion Island', 19.69, 145.41, 600], ['Mt Fuji', 35.36, 138.73, 3500]]) {
+    load(chunkIdFor(la, lo));
+    assert.ok(elevMax(la, lo) > least, name + ' was flattened to ' + elevMax(la, lo) + ' m');
+  }
+  uninstallChunks();
+  // The coarse backup grid agrees, and no longer has a hole at the date line.
+  assert.ok(elevMax(35.92, -76.82) < 300);
+  assert.ok(elevMax(51.79, -179.5) > 500, 'the Aleutians read as sea level');
+});

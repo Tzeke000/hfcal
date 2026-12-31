@@ -163,3 +163,32 @@ test('ordinary MGRS grids still resolve correctly', function() {
   const b = parseCoords('33UXP0500044000');   // Vienna area
   assert.ok(Math.abs(b.lat - 48.24) < 0.2 && Math.abs(b.lon - 16.41) < 0.2);
 });
+
+// ── v1.69 ────────────────────────────────────────────────────────────────────
+test('MGRS in band N (0-8 N) works however it is spaced', function() {
+  const want = parseCoords('51NUH 96153 65007');
+  assert.ok(Math.abs(want.lat - 6.92) < 0.01 && Math.abs(want.lon - 122.06) < 0.01);
+  for (const g of ['51N UH 96153 65007', '51N UH 96153e 65007n', '51n uh 9615365007', '51NUH9615365007', '51N UH 96153E65007N']) {
+    const r = parseCoords(g);
+    assert.equal(r.error, null, g + ': ' + r.error);
+    assert.ok(Math.abs(r.lat - want.lat) < 1e-9 && Math.abs(r.lon - want.lon) < 1e-9, g);
+  }
+  // The square whose own second letter is N must still survive.
+  assert.equal(parseCoords('31U EP 12345 67890').error, null);
+});
+
+test('MGRS typos are refused, not turned into somewhere else', function() {
+  for (const g of ['18S UJ 2348 06', '75S UJ 23480 06470', '0S UJ 23480 06470', '18I UJ 23480 06470', '31U EN 12345 6789']) {
+    const r = parseCoords(g);
+    assert.ok(isNaN(r.lat) && r.error, g + ' was accepted as ' + r.lat + ',' + r.lon);
+  }
+});
+
+test('minutes and seconds of 60 or more are refused in every written form', function() {
+  for (const g of ['34 75 00 N, 077 00 00 W', 'N 34:75:00 W 077:00:00', 'N 34:10:61 W 077:00:00', 'N 34:60.5 W 077:10.0', '34 75.200 N, 112 30.250 W']) {
+    assert.ok(isNaN(parseCoords(g).lat), g + ' was accepted');
+  }
+  for (const g of ['34 59 59 N, 077 00 00 W', 'N 34:59.99 W 077:30.250', '34.9008,-76.8806', 'N 39.19008 E 282.49583', '32.45545\u00b0 N, 80.71868\u00b0 W', '34.9 N 76.8 W']) {
+    assert.equal(parseCoords(g).error, null, g + ' was refused: ' + parseCoords(g).error);
+  }
+});

@@ -13,8 +13,9 @@ import { T } from './theme.js';
 import { exportText } from './SavedShots.jsx';
 import {
   makeTruthEntry, loadTruth, persistTruth, scoreEntry,
-  formatTruthReport, truthFilename, TRUTH_MAX, buildSubmission,
+  formatTruthReport, truthFilename, TRUTH_MAX, TRUTH_KEY, buildSubmission,
 } from '../lib/truthLog.js';
+import { useStoredList } from '../lib/storedList.js';
 import {
   getAutoReportConfig, isAutoReportConfigured, flushAutoReports, loadAutoSent,
 } from '../lib/autoReport.js';
@@ -91,12 +92,11 @@ function loadAutoGrids() { try { return localStorage.getItem(AUTO_GRIDS_KEY) || 
 function saveAutoGrids(v) { try { localStorage.setItem(AUTO_GRIDS_KEY, v); } catch (e) { /* ignore */ } }
 
 export function TruthLog({ currentShot, appVersion }) {
-  var [entries, setEntries] = useState(loadTruth);
+  var [entries, setEntries, persistFailed] = useStoredList(TRUTH_KEY, loadTruth, persistTruth);
   var [open, setOpen] = useState(false);
   var [note, setNote] = useState('');
   var [whyOpen, setWhyOpen] = useState(false);
   var [flash, setFlash] = useState(null);
-  var [persistFailed, setPersistFailed] = useState(false);
   // '' = never asked, 'never' = declined for good, 'later' = not this session.
   var [askState, setAskState] = useState(loadAsk);
   var [exact, setExact] = useState(false);
@@ -124,10 +124,6 @@ export function TruthLog({ currentShot, appVersion }) {
       window.removeEventListener('offline', down);
     };
   }, []);
-
-  // Persist as an effect of the list changing — never alongside a click
-  // handler working from a stale snapshot (the saved-shots resurrection bug).
-  useEffect(function() { setPersistFailed(!persistTruth(entries)); }, [entries]);
 
   // Entries the author has not been handed yet.
   var pending = entries.filter(function(e) { return sentIds.indexOf(e.id) === -1; });

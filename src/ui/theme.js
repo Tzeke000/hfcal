@@ -97,15 +97,18 @@ const USMC_CSS = [
   "@keyframes usmcArrowPulse { 0%,100% { transform: translateX(0); opacity: 1; } 50% { transform: translateX(4px); opacity: 0.6; } }",
 
   /* ── Night (red-light) mode ───────────────────────────────────────────────
-     Toggled via data-night on <html>. Strip colour from the whole app, then
-     multiply a red veil over it: white text -> red, black stays black, so the
-     result is red-on-black that keeps a Marine\u2019s dark adaptation. Applied
-     globally so it needs no change to the T palette every component reads. */
-  // On <html>, not <body>: a filter on any other element becomes the
-  // containing block for position:fixed children, which un-pinned the bottom
-  // tab bar at night — it sat at the foot of the whole page, ~9,000 px down,
-  // instead of at the bottom of the screen. The root element is exempt.
-  "html[data-night] { filter: grayscale(1) brightness(0.85) contrast(1.05); }",
+     Toggled via data-night on <html>. Two layers over the whole app: one
+     brightens it (dodge leaves black black), then a red multiply keeps only
+     the red channel, so white text -> red and every other colour -> a shade of
+     red. Applied globally so it needs no change to the T palette.
+
+     There is deliberately NO filter here (v1.69). A grayscale() on <html> or
+     <body> runs AFTER the veil inside it and strips the red straight back out:
+     from v1.43 to v1.68 "night mode" was dim grey, brightest pixel 58/255, and
+     every test passed because they checked that a filter was set, not what
+     colour came out. A filter on <body> also un-pins the fixed tab bar. The
+     test now counts pixels. */
+  "html[data-night] body::before { content: \"\"; position: fixed; inset: 0; background: #666; mix-blend-mode: color-dodge; pointer-events: none; z-index: 2147482999; }",
   "html[data-night] body::after { content: \"\"; position: fixed; inset: 0; background: #ff1a00; mix-blend-mode: multiply; pointer-events: none; z-index: 2147483000; }",
   /* The QR box has to sit ABOVE that veil at night (red multiply drops its
      contrast below what a decoder reads). Lifting only it put it above the
@@ -115,7 +118,8 @@ const USMC_CSS = [
      is lifted at all. */
   "html[data-night] .usmc-qr-lift { position: relative; z-index: 2147483001; }",
   "html[data-night] .usmc-chrome { z-index: 2147483002 !important; }",
-  "html[data-night] .usmc-chrome::after { content: \"\"; position: absolute; inset: 0; background: #ff1a00; mix-blend-mode: multiply; pointer-events: none; }"
+  "html[data-night] .usmc-chrome::before { content: \"\"; position: absolute; inset: 0; background: #666; mix-blend-mode: color-dodge; pointer-events: none; z-index: 1; }",
+  "html[data-night] .usmc-chrome::after { content: \"\"; position: absolute; inset: 0; z-index: 2; background: #ff1a00; mix-blend-mode: multiply; pointer-events: none; }"
 ].join("\n");
 
 // ── STYLE INJECTOR ────────────────────────────────────────────────────────────

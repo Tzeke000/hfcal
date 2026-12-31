@@ -182,10 +182,26 @@ function parseMGRS(raw) {
     // Strip the trailing e/n markers DAGR prints ("11897e 53935n") — anchored
     // to a preceding DIGIT so a 100 km square such as "31U EN 12345 67890"
     // keeps its letters instead of losing the N.
-    var clean = raw.trim().toUpperCase()
-      .replace(/(\d)[EN](?=\s|$)/g, '$1')
-      .replace(/\s+/g, '');
-    var pt = _MGRS.toPoint(clean);
+    //
+    // And only in the part AFTER the square's letters (v1.69): in "51N UH …"
+    // the band letter N also follows a digit, so every spaced grid between the
+    // equator and 8N — the southern Philippines, Palau — was refused.
+    var m = raw.trim().toUpperCase().match(/^(\d{1,2})\s*([C-HJ-NP-X])\s*([A-HJ-NP-Z]{2})\s*(.*)$/);
+    if (!m) throw new Error('check the zone and letters');
+    var zone = parseInt(m[1], 10);
+    if (zone < 1 || zone > 60) throw new Error('zone must be 1 to 60');
+    var parts = m[4].replace(/(\d)[EN](?=\s|\d|$)/g, '$1 ').trim().split(/\s+/).filter(Boolean);
+    // Unequal halves mean a dropped digit. Joined up they still parse, into a
+    // place up to ~100 km away, so refuse instead of guessing.
+    if (parts.length === 2 && parts[0].length !== parts[1].length) {
+      throw new Error('easting and northing need the same number of digits');
+    }
+    var pt = _MGRS.toPoint(m[1] + m[2] + m[3] + parts.join(''));
+    // The band letter must agree with where the square actually lands.
+    var bandLo = 'CDEFGHJKLMNPQRSTUVWX'.indexOf(m[2]) * 8 - 80;
+    if (pt[1] < bandLo - 1.5 || pt[1] > bandLo + (m[2] === 'X' ? 12 : 8) + 1.5) {
+      throw new Error('those letters do not go together');
+    }
     return validated(pt[1], pt[0]);
   } catch(e) {
     return { lon: NaN, lat: NaN, error: 'Invalid MGRS: ' + e.message };
@@ -216,7 +232,24 @@ function validated(lat, lon) {
   return { lat: lat, lon: lon, error: null };
 }
 
+// Minutes and seconds run 0-59. "34 75 00 N" used to read as 35.25 (v1.69).
 export function parseCoords(raw) {
+  var r = parseCoordsRaw(raw);
+  if (!isNaN(r.lat) && !looksLikeMGRS(String(raw).trim())) {
+    var groups = String(raw).match(/\d+(?:[:\u00b0\u02da'\s]+\d+(?:\.\d+)?){1,2}/g) || [];
+    // Only degree-minute(-second) groups: a hemisphere letter must be present,
+    // so a plain "34.9, -76.8" pair is never mistaken for one.
+    if (/[NSEW]/i.test(raw)) for (var i = 0; i < groups.length; i++) {
+      var n = groups[i].split(/[:\u00b0\u02da'\s]+/).map(Number);
+      if (n.slice(1).some(function(x) { return x >= 60; })) {
+        return { lat: NaN, lon: NaN, error: 'Minutes and seconds must be under 60' };
+      }
+    }
+  }
+  return r;
+}
+
+function parseCoordsRaw(raw) {
   var s = (raw || '').trim();
   if (!s) return { lat: NaN, lon: NaN, error: 'Empty input' };
 

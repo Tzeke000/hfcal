@@ -570,6 +570,194 @@ describe('install count stays clean (v1.66)', { skip: SKIP, concurrency: 1 }, ()
   }
 });
 
+describe('v1.69 fixes on screen', { skip: SKIP, concurrency: 1 }, () => {
+  const NEAR = 'N 34:58:00 W 076:46:00';            // ~13 km from Cherry Point
+  const text = page => page.evaluate(() => document.body.innerText);
+  const save = page => page.evaluate(() => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'SAVE CURRENT').click());
+  const stored = (page, k) => page.evaluate(k => JSON.parse(localStorage.getItem(k) || 'null'), k);
+  const FREQ = 'input[placeholder="e.g. 7.3"]';
+
+  test('NOAA\'s current solar feed is read, and its age is shown per reading', async () => {
+    const page = await newPage(browser);
+    await page.route('**/services.swpc.noaa.gov/**', r => r.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' },
+      body: r.request().url().includes('10cm') ? '[{"flux":180,"time_tag":"2026-12-29T20:00:00"}]' : '[{"time_tag":"2026-12-30T09:00:00","Kp":4.0}]' }));
+    await calculate(page, CHERRY_POINT, OKINAWA);
+    await page.waitForFunction(() => { try { return JSON.parse(localStorage.getItem('hfcalc_spacewx_v1')).sfi === 180; } catch (e) { return false; } }, null, { timeout: 5000 });
+    await page.waitForFunction(() => /SOLAR FLUX \(SFI\)\s+180/i.test(document.body.innerText), null, { timeout: 5000 });
+    await toggleCard(page, 'Frequency Check', 'OPEN');
+    assert.match(await text(page), /\(from NOAA\)/, 'the verdict is not using the reading on the card');
+    await page.context().close();
+  });
+
+  test('an old flux is never relabelled LIVE because Kp just arrived', async () => {
+    const page = await newPage(browser);
+    await page.evaluate(() => { const old = Date.now() - 90 * 864e5; localStorage.setItem('hfcalc_spacewx_v1', JSON.stringify({ v: 2, sfi: 85, sfiAt: old, kp: 1, kpAt: old, fetchedAt: old })); });
+    await page.route('**/services.swpc.noaa.gov/**', r => r.request().url().includes('10cm') ? r.abort()
+      : r.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: '[{"time_tag":"x","Kp":4.0}]' }));
+    await calculate(page, CHERRY_POINT, OKINAWA);
+    await page.waitForFunction(() => /GEOMAGNETIC \(KP\)\s+4\.0/i.test(document.body.innerText), null, { timeout: 5000 });
+    assert.doesNotMatch(await text(page), /SOLAR FLUX \(SFI\)\s+85/i);
+    assert.match(await text(page), /No current solar flux reading/);
+    await page.context().close();
+  });
+
+  test('a short shot gets vertical antennas and no skywave verdict', async () => {
+    const page = await newPage(browser);
+    await calculate(page, CHERRY_POINT, NEAR);
+    let t = await text(page);
+    assert.match(t, /GROUND WAVE/);
+    assert.match(t, /The other station needs a vertical too/);
+    assert.match(t, /QUARTER-WAVE VERTICAL/);
+    assert.doesNotMatch(t, /broadside toward target|Keep antenna low and horizontal|minimize height/i);
+    await page.fill(FREQ, '28');
+    await page.waitForTimeout(500);
+    await toggleCard(page, 'Frequency Check', 'OPEN');
+    t = await text(page);
+    assert.doesNotMatch(t, /ABOVE MUF|PATH CLOSED/);
+    assert.match(t, /GROUND WAVE — LOWER IS BETTER/);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  test('60 km over land is NVIS now, hung at a height that matches the frequency', async () => {
+    const page = await newPage(browser);
+    await calculate(page, '35.6,-78.9', '35.6,-78.24');
+    const t = await text(page);
+    assert.match(t, /NVIS \(up to 500 km\)/i);
+    assert.match(t, /13–34 ft/, 'expected 0.1-0.25 wavelength at 7.3 MHz');
+    assert.doesNotMatch(t, /8–10 ft|3 to 6 feet only/);
+    await page.context().close();
+  });
+
+  test('flat San Diego is not a mountain', async () => {
+    const page = await newPage(browser);
+    await calculate(page, '32.70,-117.10', '32.73,-117.25');
+    await page.waitForTimeout(1200);              // let the detailed terrain land
+    const t = await text(page);
+    assert.doesNotMatch(t, /rises \d{3,} m above/, (t.match(/[^\n]*rises[^\n]*/) || [''])[0]);
+    assert.match(t, /GROUND WAVE/);
+    await page.context().close();
+  });
+
+  test('two open copies keep each other\'s shots and frequencies', async () => {
+    const a = await newPage(browser);
+    const b = await a.context().newPage();
+    await b.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+    await b.waitForSelector('button:has-text("CALCULATE")');
+    for (const [p, to] of [[b, NEAR], [a, OKINAWA]]) {
+      await calculate(p, CHERRY_POINT, to);
+      await toggleCard(p, 'Saved Shots & Export', 'OPEN');
+      await save(p);
+      await p.waitForTimeout(150);
+    }
+    assert.equal((await stored(a, 'hfcalc_shots_v1')).length, 2, 'one copy erased the other\'s shot');
+    await b.waitForFunction(() => /2 saved/.test(document.body.innerText), null, { timeout: 3000 });
+    await a.context().close();
+  });
+
+  test('a link\'s month and power belong to that plan, not the next one', async () => {
+    const page = await newPage(browser);
+    const other = (new Date().getMonth() + 6) % 12 + 1;
+    await page.goto(BASE_URL + `?from=34.9,-76.88&to=32.65,-114.6&freq=7.3&month=${other}&watts=150`, { waitUntil: 'domcontentloaded' });
+    await page.locator('[data-month-note]').waitFor({ timeout: 5000 });
+    await calculate(page, CHERRY_POINT, OKINAWA);
+    assert.equal(await page.locator('[data-month-note]').count(), 0, 'the link\'s month leaked into a new plan');
+    await toggleCard(page, 'Saved Shots & Export', 'OPEN');
+    await save(page);
+    const fc = (await stored(page, 'hfcalc_shots_v1'))[0].freqCheck;
+    assert.equal(fc.month, new Date().getMonth() + 1);
+    assert.equal(fc.txWatts, 20);
+    await page.context().close();
+  });
+
+  test('frequency, power and wire survive closing the app', async () => {
+    const page = await newPage(browser);
+    await page.evaluate(() => { window.HFCalc.setFrequency('14.2'); window.HFCalc.setTxWatts(150); window.HFCalc.setWireCore('galvanized_steel'); });
+    await calculate(page, CHERRY_POINT, OKINAWA);
+    await page.waitForTimeout(400);
+    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('button:has-text("CALCULATE")');
+    assert.equal(await page.inputValue(FREQ), '14.2');
+    await calculate(page, CHERRY_POINT, OKINAWA);
+    await toggleCard(page, 'Saved Shots & Export', 'OPEN');
+    await save(page);
+    const s = (await stored(page, 'hfcalc_shots_v1'))[0];
+    assert.equal(s.freqCheck.txWatts, 150);
+    assert.equal(s.wireCore, 'galvanized_steel');
+    await page.context().close();
+  });
+
+  test('a location error clears when the location is corrected', async () => {
+    const page = await newPage(browser);
+    const inp = page.locator('input[placeholder*="15T XG"]').nth(1);
+    await inp.fill('18S UJ 2348 06');
+    await page.getByRole('button', { name: 'CALCULATE', exact: true }).click();
+    await page.waitForFunction(() => /same number of digits/.test(document.body.innerText), null, { timeout: 3000 });
+    await inp.fill('18S UJ 23480 06470');
+    await page.waitForTimeout(200);
+    assert.doesNotMatch(await text(page), /same number of digits/);
+    await page.context().close();
+  });
+});
+
+describe('UPDATE NOW never deletes the working copy (v1.69)', { skip: SKIP, concurrency: 1 }, () => {
+  test('signal dropping right after the check leaves the app openable offline', async () => {
+    const page = await newPage(browser);
+    const ctx = page.context();
+    await page.waitForFunction(() => /Offline ready/.test(document.body.innerText), null, { timeout: 120000, polling: 1000 });
+    // A newer version exists; everything after its version.json fails.
+    await ctx.route('**/version.json*', r => r.fulfill({ status: 200, contentType: 'application/json', body: '{"version":"99.0.0"}' }));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    const before = await page.evaluate(async () => (await Promise.all((await caches.keys()).map(async k => (await (await caches.open(k)).keys()).length))).reduce((a, b) => a + b, 0));
+    assert.ok(before > 300, 'the app is not stored to begin with');
+    await ctx.route('**/sw.js', r => r.abort());
+    await page.getByRole('button', { name: 'UPDATE NOW' }).click();
+    await page.waitForTimeout(2500);
+    const after = await page.evaluate(async () => (await Promise.all((await caches.keys()).map(async k => (await (await caches.open(k)).keys()).length))).reduce((a, b) => a + b, 0));
+    assert.ok(after >= before, `UPDATE deleted the stored app: ${before} files -> ${after}`);
+    await ctx.setOffline(true);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('button:has-text("CALCULATE")', { timeout: 15000 });
+    await ctx.close();
+  });
+});
+
+describe('saved sites (v1.69)', { skip: SKIP, concurrency: 1 }, () => {
+  test('name it once, pick it for either station, delete it', async () => {
+    const page = await newPage(browser);
+    const locs = page.locator('input[placeholder*="15T XG"]');
+    await locs.nth(0).fill(CHERRY_POINT);
+    await page.getByRole('button', { name: 'Save your location as a site' }).click();
+    await page.getByLabel('Name for this site').fill('Cherry Point');
+    await page.getByRole('button', { name: 'SAVE', exact: true }).click();
+    // Recognised straight away, and offered to the OTHER station too.
+    assert.equal(await page.getByLabel('Pick a saved site for your location').inputValue(), 'Cherry Point');
+    await locs.nth(0).fill('');
+    await page.getByLabel('Pick a saved site for the target').selectOption('Cherry Point');
+    assert.equal(await locs.nth(1).inputValue(), CHERRY_POINT);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('button:has-text("CALCULATE")');
+    await page.getByLabel('Pick a saved site for your location').selectOption('Cherry Point');
+    assert.equal(await locs.nth(0).inputValue(), CHERRY_POINT);
+    await toggleCard(page, 'Saved Sites', 'OPEN');
+    await page.getByRole('button', { name: 'Delete site Cherry Point' }).click();
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('hfcalc_sites_v1'))), []);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  test('CLEAR SAVED DATA removes the sites as it says', async () => {
+    const page = await newPage(browser);
+    await page.evaluate(() => localStorage.setItem('hfcalc_sites_v1', JSON.stringify([{ name: 'A', loc: '34.9,-76.88' }])));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('button:has-text("CALCULATE")');
+    await toggleCard(page, 'Saved Shots & Export', 'OPEN');
+    await page.getByRole('button', { name: /CLEAR SAVED DATA/ }).click();
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('hfcalc_sites_v1'))), []);
+    await page.context().close();
+  });
+});
+
 describe('Android signing-key notice (v1.64)', { skip: SKIP, concurrency: 1 }, () => {
   test('the website says who it is for, and GOT IT makes it stay gone', async () => {
     const page = await newPage(browser);
@@ -919,7 +1107,7 @@ describe('solar geometry on screen', { skip: SKIP, concurrency: 1 }, () => {
       if (m) m.click();
     });
     await page.waitForTimeout(200);
-    await page.locator('select').first().selectOption('11');
+    await page.getByLabel('Time of day (UTC)').selectOption('11');
     await page.waitForTimeout(400);
     const cells = await page.evaluate(() => {
       const out = {};
@@ -1925,6 +2113,22 @@ describe('offline (the core claim)', { skip: SKIP, concurrency: 1 }, () => {
   });
 });
 
+// The brightest value of each channel actually on screen.
+async function screenColours(page) {
+  const b64 = (await page.screenshot()).toString('base64');
+  const probe = await page.context().newPage();
+  const out = await probe.evaluate(async b => {
+    const i = new Image(); i.src = 'data:image/png;base64,' + b; await i.decode();
+    const c = document.createElement('canvas'); c.width = i.width; c.height = i.height;
+    const g = c.getContext('2d'); g.drawImage(i, 0, 0);
+    const d = g.getImageData(0, 0, c.width, c.height).data; const max = [0, 0, 0];
+    for (let k = 0; k < d.length; k += 4) for (let j = 0; j < 3; j++) if (d[k + j] > max[j]) max[j] = d[k + j];
+    return { max };
+  }, b64);
+  await probe.close();
+  return out;
+}
+
 describe('night mode and next-window (v1.43)', { skip: SKIP, concurrency: 1 }, () => {
   test('the night toggle applies a red-light veil and persists', async () => {
     const page = await newPage(browser);
@@ -1934,10 +2138,12 @@ describe('night mode and next-window (v1.43)', { skip: SKIP, concurrency: 1 }, (
     await page.waitForTimeout(150);
     const on = await page.evaluate(() => document.documentElement.getAttribute('data-night'));
     assert.equal(on, '1', 'night mode did not turn on');
-    // The veil is a ::after on body — assert the app desaturates (filter set).
-    const filtered = await page.evaluate(() =>
-      getComputedStyle(document.documentElement).filter !== 'none');
-    assert.ok(filtered, 'night mode set no filter on the page');
+    // What COLOUR comes out, not which style is set (v1.69). This checked that
+    // a filter existed for 25 releases while the screen was grey: the filter
+    // was what stripped the red out.
+    const px = await screenColours(page);
+    assert.ok(px.max[0] > 200, 'night text is too dim to read: brightest red ' + px.max[0]);
+    assert.ok(px.max[1] < 60 && px.max[2] < 30, 'night mode leaks green/blue: ' + px.max);
     // Persists across reload.
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForSelector('button:has-text("CALCULATE")');
@@ -1961,7 +2167,7 @@ describe('night mode and next-window (v1.43)', { skip: SKIP, concurrency: 1 }, (
     await page.waitForTimeout(300);
     let sawClosedWithWindow = false;
     for (const h of ['0', '2', '4', '6', '18', '22']) {
-      await page.locator('select').first().selectOption(h);
+      await page.getByLabel('Time of day (UTC)').selectOption(h);
       await page.waitForTimeout(250);
       const txt = await page.evaluate(() => document.body.innerText);
       if (/PATH CLOSED AT THIS POWER/.test(txt)) {

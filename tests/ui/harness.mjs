@@ -181,6 +181,10 @@ export async function launch() {
 // of the app is that it still works when it does.
 export async function newPage(browser) {
   const ctx = await browser.newContext({ viewport: { width: 420, height: 900 } });
+  // No live space weather in tests (v1.69). A real reading landing between two
+  // assertions moves the MUF, so results depended on the network and the sun.
+  // Tests that want a reading route their own; the newest route wins.
+  await ctx.route('**/services.swpc.noaa.gov/**', r => r.abort());
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));

@@ -2,15 +2,17 @@ import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import {
   WIRE_GAUGES, WIRE_CORES, computeVF,
   wavelength, toLengths, apexHeightPlan,
+  nvisHeightFt,
 } from "../physics/antennaMath.js";
 import {
   geodesics, propagationZone, terrainMaskAdvice, bearingToCardinal, HOP, calcHops,
-  pathMidpoint, reflectionPoints, groundWaveMultiplier,
+  pathMidpoint, reflectionPoints, groundWaveMultiplier, groundWaveReachKm,
 } from "../physics/propagation.js";
 import {
   SWPC_FLUX_URL, SWPC_KINDEX_URL,
   parseFluxPayload, parseKIndexPayload,
   interpretSFI, interpretKp, spaceWxAdvice,
+  usableReading, mergeReading, ageLabel,
 } from "../lib/spacewx.js";
 import { assessFrequency, frequencyForecast, bestBlocks, DEFAULT_TX_WATTS, DEFAULT_SSN,
          FOT_DAYS_IN_10, MUF_DAYS_IN_10, foF2Source, nextOpenWindow,
@@ -32,6 +34,10 @@ import { WhatsNew } from './WhatsNew.jsx';
 import { recordVersionSeen } from '../lib/versionsSeen.js';
 import { OfflineStatus } from './OfflineStatus.jsx';
 import { AndroidSwitchNotice } from './AndroidSwitchNotice.jsx';
+import { SitePicker, SitesCard } from './Sites.jsx';
+import { SITES_KEY, loadSites, persistSites } from '../lib/sites.js';
+import { useStoredList } from '../lib/storedList.js';
+import { loadPrefs, savePrefs, clearPrefs } from '../lib/prefs.js';
 import { RosterPrompt, RosterHelpCard } from './Roster.jsx';
 import { isRosterConfigured } from '../lib/roster.js';
 import { isNativeApp, isInstalledApp, isDesktopApp, SITE_URL, appDownloadUrl, WINDOWS_DOWNLOAD_URL } from '../lib/platform.js';
@@ -196,7 +202,7 @@ function extractCoordFromOCR(text) {
 // Given path analysis, produces a plain-English antenna setup directive
 function antennaDirective(distKm, freqMHz, bearing, terrain, hopResults) {
   var cardinal = bearingToCardinal(bearing);
-  var zone = propagationZone(distKm);
+  var zone = propagationZone(distKm, terrain, freqMHz);
   var terrainMask = terrainMaskAdvice(distKm, terrain);
   if (terrainMask && zone === 'groundwave') zone = 'nvis';
   var oceanFrac = terrain.oceanFrac || 0;
@@ -239,23 +245,30 @@ function antennaDirective(distKm, freqMHz, bearing, terrain, hopResults) {
   }
 
   if (zone === 'groundwave') {
-    antennaType = 'Low horizontal dipole or longwire';
-    whichWay = 'Orient wire perpendicular to ' + cardinal + ' (broadside toward target)';
-    physGeometry = 'Keep wire 3\u20136 ft above ground. No angle needed \u2014 ground wave follows surface.';
+    // Vertical at BOTH ends (v1.69). This said "low horizontal wire, broadside"
+    // for years. The ground shorts out a horizontal field, so a low wire puts
+    // almost nothing along the surface, and broadside is its dead direction
+    // toward a whip. MCRP 3-40.3C and the ITU ground-wave handbook say the
+    // same; the numbers are in docs/VALIDATION.md Part 61.
+    antennaType = 'Vertical \u2014 the radio\u2019s whip, or a quarter-wave vertical';
+    whichWay = 'A vertical works in every direction. The other station needs a vertical too \u2014 tell them. If one of you only has a wire, point the END of it at the other station (' + cardinal + ' from you), never the side.';
+    physGeometry = 'Stand the whip straight up, clear of vehicles and wet brush. Lay out radials or a ground stake, and get as high as the ground allows.';
     // What the ground under the wire is worth. On a ground-wave shot this is
     // the biggest single factor in how far you get, and the app has always
     // known the conductivity along the path without ever saying so.
     var gwMult = groundWaveMultiplier(terrain.condMSm);
     var gwNote = gwMult >= 1.6
-      ? ' The ground here is wet or salt \u2014 about ' + gwMult.toFixed(1) + '\u00d7 the range you would get over average dry land. Get the wire as close to the water as you can.'
+      ? ' Water or wet ground on this path carries ground wave better than average land. Set up as close to the water as you can.'
       : gwMult <= 0.7
-        ? ' The ground here is dry and poor \u2014 roughly ' + gwMult.toFixed(1) + '\u00d7 the range of average land. Move toward damp ground, a stream or a coast if you can, or lay out more radials.'
+        ? ' The ground here is dry and carries ground wave poorly. Move toward damp ground, a stream or a coast if you can, or lay out more radials.'
         : '';
-    whyAngle = 'Ground wave \u2014 signal travels along the Earth surface. Height and angle are irrelevant; maximize wire length and minimize height.' + gwNote + coverageNote;
+    whyAngle = 'Ground wave \u2014 the signal travels along the Earth\u2019s surface, which only a vertical antenna feeds well. Good to about '
+      + Math.round(groundWaveReachKm(terrain, freqMHz)) + ' km on this ground with a manpack at 20 W (more power reaches somewhat farther). If you cannot raise them, switch both ends to a horizontal NVIS wire.' + gwNote + coverageNote;
   } else if (zone === 'nvis') {
     antennaType = 'NVIS horizontal dipole';
     whichWay = 'Wire orientation does not matter \u2014 NVIS is omnidirectional';
-    physGeometry = 'Hang wire 3\u20136 ft above ground (0.05\u20130.15\u03bb). Signal fires straight up at ~80\u201390\u00b0.';
+    var nvisFt = nvisHeightFt(freqMHz);
+    physGeometry = 'Hang the wire ' + nvisFt.lo + '\u2013' + nvisFt.hi + ' ft above ground (0.1\u20130.25\u03bb at this frequency). Signal fires straight up at ~80\u201390\u00b0. If you cannot get that high, go as high as you can: a wire at 3\u20136 ft still goes straight up but loses most of its power into the ground.';
     whyAngle = terrainMask
       ? 'NVIS \u2014 CHOSEN BECAUSE OF THE TERRAIN, not the distance. '
         + terrainMask.name + ' rises ' + terrainMask.reliefM.toFixed(0)
@@ -265,8 +278,8 @@ function antennaDirective(distKm, freqMHz, bearing, terrain, hopResults) {
         + 'A ground wave does not get weaker against that \u2014 it stops, and the '
         + 'far station sits in dead space behind it. NVIS goes nearly straight '
         + 'up and comes nearly straight down, so the ridge stops mattering. '
-        + 'Keep the wire LOW (3\u20136 ft) \u2014 raising it here works against you.'
-      : 'NVIS \u2014 signal goes nearly vertical, bounces off ionosphere. Low height is the requirement, not direction.' + coverageNote;
+        + 'Keep the wire at or below a quarter wave (' + nvisFt.hi + ' ft) so it keeps firing upward.'
+      : 'NVIS \u2014 signal goes nearly vertical, bounces off ionosphere. The other station needs a horizontal wire too: a whip has a dead spot straight up.' + coverageNote;
   } else {
     // Skywave \u2014 use takeoff angle geometry
     if (zone === 'singlehop' || zone === 'mediumdx') {
@@ -280,11 +293,12 @@ function antennaDirective(distKm, freqMHz, bearing, terrain, hopResults) {
 
     whichWay = 'From your station, point antenna (or sloper low end) toward ' + bearing.toFixed(0) + '\u00b0 (' + cardinal + ') \u2014 the bearing to the target';
 
-    // Physical angle geometry: for a sloper the wire angle from horizontal = 90 - takeoff_angle
-    var wireAngleFromHoriz = 90 - finalAngle;
-    physGeometry = 'Takeoff angle: ' + finalAngle + '\u00b0. '
-      + 'For a sloper: slope wire ' + wireAngleFromHoriz.toFixed(0) + '\u00b0 from horizontal toward target. '
-      + 'For an inverted-V: apex height determines angle \u2014 raise apex until leg-to-ground angle equals ' + wireAngleFromHoriz.toFixed(0) + '\u00b0.';
+    // HEIGHT sets the angle, not leg slope (v1.69). This told the operator to
+    // steepen the legs to 90 minus the takeoff angle, which contradicted the
+    // card below it (legs no steeper than 55\u00b0) and its own build steps (30-45\u00b0).
+    physGeometry = 'Takeoff angle: ' + finalAngle + '\u00b0. Height sets it: a higher feed point gives a lower angle. '
+      + 'Inverted-V: use the apex height on its card below, legs sloping about 45\u00b0. '
+      + 'Sloper: slope the wire 30\u201345\u00b0, low end toward the target, high end as high as you can get it.';
 
     // Why this angle
     var parts = ['Baseline for ' + distKm.toFixed(0) + ' km path: ' + toa.baseDeg + '\u00b0'];
@@ -324,6 +338,7 @@ function antennaDirective(distKm, freqMHz, bearing, terrain, hopResults) {
     chordal:      toa.chordal,
     adjustments:  toa.adjustments,
     zone:         zone,
+    nvisFt:       nvisHeightFt(freqMHz),
   };
 }
 
@@ -552,12 +567,12 @@ function AntennaDirectiveCard({ directive }) {
           )}
         </div>
         <div style={{ background: T.bg, border: '1px solid ' + T.borderHi, borderRadius: 8, padding: '12px 14px', textAlign: 'center' }}>
-          <div style={{ color: T.textMute, fontSize: '0.58rem', fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: 4 }}>{d.zone === 'groundwave' || d.zone === 'nvis' ? 'Wire Height' : 'Takeoff Angle'}</div>
+          <div style={{ color: T.textMute, fontSize: '0.58rem', fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: 4 }}>{d.zone === 'groundwave' ? 'Antenna' : d.zone === 'nvis' ? 'Wire Height' : 'Takeoff Angle'}</div>
           <div style={{ color: T.warn, fontWeight: 900, fontSize: '1.6rem', lineHeight: 1 }}>
-            {d.zone === 'groundwave' ? '3\u20136 ft' : d.zone === 'nvis' ? '3\u20136 ft' : d.takeoffDeg + '\u00b0'}
+            {d.zone === 'groundwave' ? 'VERTICAL' : d.zone === 'nvis' ? d.nvisFt.lo + '\u2013' + d.nvisFt.hi + ' ft' : d.takeoffDeg + '\u00b0'}
           </div>
           <div style={{ color: T.textSec, fontWeight: 400, fontSize: '0.72rem', marginTop: 3 }}>
-            {d.zone === 'groundwave' || d.zone === 'nvis' ? 'above ground' : 'from horizontal'}
+            {d.zone === 'groundwave' ? 'both ends' : d.zone === 'nvis' ? 'above ground' : 'from horizontal'}
           </div>
         </div>
       </div>
@@ -717,7 +732,7 @@ function LongwireGeoCalc({ wireLenMeters }) {
 // ── ANTENNA RECOMMENDATIONS ────────────────────────────────────────────────────
 
 function getAntennaRecommendations(distKm, freqMHz, vf, terrain) {
-  var zone = propagationZone(distKm);
+  var zone = propagationZone(distKm, terrain, freqMHz);
   // A ridge between the stations puts the far end in dead space for ground
   // wave. NVIS goes over it, so the mode is chosen by the rock as well as the
   // distance — not by distance alone.
@@ -731,22 +746,45 @@ function getAntennaRecommendations(distKm, freqMHz, vf, terrain) {
   var hwFt = (wl / 2) * 3.28084;
 
   var zoneNames = {
-    groundwave: 'GROUND WAVE (0-80 km)',
-    nvis: 'NVIS (80-500 km)',
+    groundwave: 'GROUND WAVE (short range)',
+    nvis: 'NVIS (up to 500 km)',
     singlehop: 'SINGLE-HOP SKYWAVE (500-2000 km)',
     mediumdx: 'MEDIUM DX (2000-4000 km)',
     longdx: 'LONG DX (4000+ km)',
   };
 
   var zoneNotes = {
-    groundwave: 'Signal travels along the earth surface. Use 2-10 MHz. Lower = farther. Keep antenna low and horizontal.',
-    nvis: 'Signal goes nearly straight up, bounces off ionosphere. Use 2-10 MHz (lower at night). Keep antenna LOW (0.1-0.25 wavelength above ground).',
-    singlehop: 'Signal leaves at 15-30 degree angle, bounces off F-layer once. 7-21 MHz. Day: 14-21 MHz, Night: 7 MHz.',
+    groundwave: 'Signal travels along the earth surface. Use 2-10 MHz; lower goes farther. Vertical antennas at BOTH ends.',
+    nvis: 'Signal goes nearly straight up, bounces off ionosphere. Use 2-10 MHz (lower at night). Horizontal wire at both ends, 0.1-0.25 wavelength above ground.',
+    singlehop: 'Signal bounces off the F-layer once: steep (about 50 degrees) near 500 km, shallow (about 15) near 2000. Shorter shots need lower frequencies \u2014 use the Frequency Check for this path, not a rule of thumb.',
     mediumdx: 'Need lower takeoff angles (10-20 deg). Use 14-21 MHz during day. NVIS will NOT reach this distance.',
     longdx: 'Need very low takeoff angles (3-10 deg) and multi-hop. Use 14-28 MHz day, 7-14 MHz night.',
   };
 
+  var nv = nvisHeightFt(freqMHz);
+
   var allAntennas = {
+    // The fallback when one end has no whip or mast (v1.69). A wire radiates
+    // vertical polarization off its ENDS: NEC2 puts it 3-7 dB behind a whip
+    // that way on land, and effectively deaf broadside.
+    gw_wire: {
+      name: 'WIRE, POINTED AT THEM (FALLBACK)',
+      imageKey: 'dipole',
+      noImage: true,
+      isGwWire: true,
+      description: 'No whip? An ordinary half-wave dipole can still work a ground-wave shot if its END points at the other station.',
+      pros: 'Uses wire you already have. A few dB behind a whip on land when pointed end-on.',
+      cons: 'Works off the ends only. Turned broadside it cannot hear a whip. Poor choice over water.',
+      angleNote: 'Point the END of the wire at the target. This is the opposite of a normal skywave dipole.',
+      height: hwFt.toFixed(1) + ' ft (' + (wl / 2).toFixed(2) + ' m) total — each element ' + qwFt.toFixed(1) + ' ft, as high as you can get it',
+      buildSteps: [
+        'Cut two elements each ' + qwFt.toFixed(1) + ' ft. Total wire = ' + hwFt.toFixed(1) + ' ft.',
+        'Connect to a center SO-239 feed point.',
+        'Run the wire in line with the target bearing, so one END points at the other station.',
+        'Get it as high as your supports allow.',
+        'Run coax down from the center to the radio. Tune ATU if SWR > 2:1.',
+      ],
+    },
     invertedv: {
       name: 'INVERTED-V DIPOLE',
       imageKey: 'invertedv',
@@ -801,15 +839,15 @@ function getAntennaRecommendations(distKm, freqMHz, vf, terrain) {
     nvis_dipole: {
       name: 'NVIS DIPOLE',
       imageKey: 'nvis_dipole',
-      description: 'Horizontal dipole hung intentionally very low (3-6 ft above ground). Signal shoots straight up, bounces off ionosphere for regional coverage 50-500 km.',
+      description: 'Horizontal dipole hung low for its wavelength (' + nv.lo + '-' + nv.hi + ' ft at this frequency). Signal shoots straight up, bounces off ionosphere for regional coverage 50-500 km.',
       pros: 'Excellent regional coverage 50-500 km. Hard to DF. Simple build.',
-      cons: 'Useless beyond 500 km. Inefficient if raised too high.',
-      angleNote: 'Keep wire 3-6 ft above ground. Signal radiates STRAIGHT UP (NVIS). Low supports only.',
-      height: hwFt.toFixed(1) + ' ft (' + (wl / 2).toFixed(2) + ' m) total — hung 3-6 ft above ground only',
+      cons: 'Useless beyond 500 km. Raised past a quarter wave it stops firing straight up.',
+      angleNote: 'Hang it ' + nv.lo + '-' + nv.hi + ' ft up (0.1-0.25 wavelength). Signal radiates STRAIGHT UP (NVIS). Lower still works but wastes power in the ground.',
+      height: hwFt.toFixed(1) + ' ft (' + (wl / 2).toFixed(2) + ' m) total — hung ' + nv.lo + '-' + nv.hi + ' ft above ground',
       buildSteps: [
         'Cut two elements each ' + qwFt.toFixed(1) + ' ft.',
         'Connect to SO-239 center feed. No balun required for NVIS.',
-        'Stake wire between two LOW supports — 3 to 6 feet only. Do NOT raise higher.',
+        'Hang the wire between two supports ' + nv.lo + ' to ' + nv.hi + ' ft up. No higher. If you cannot reach ' + nv.lo + ' ft, go as high as you can.',
         'Run coax horizontally from center to Harris radio.',
         'Orient wire in any direction — NVIS is omnidirectional.',
         'Use 2-10 MHz. Lower freq at night. Confirm ionosphere supports NVIS before transmitting.',
@@ -820,13 +858,13 @@ function getAntennaRecommendations(distKm, freqMHz, vf, terrain) {
       imageKey: 'nvis_invertedv',
       description: 'Low inverted-V variant for NVIS. Center raised slightly, legs slope to ground stakes. Keeps wire low enough for vertical radiation.',
       pros: 'Single center support. Compact footprint. Good NVIS performance.',
-      cons: 'Center must remain low (~8-10 ft max). Reduces performance if raised too high.',
-      angleNote: 'Center height 8-10 ft max. Legs slope to ground. Signal radiates upward for ionosphere bounce.',
-      height: qwFt.toFixed(1) + ' ft per leg — center NO higher than 10 ft for NVIS',
+      cons: 'Slightly weaker straight up than a flat wire at the same height. Raised past a quarter wave it stops firing straight up.',
+      angleNote: 'Center height ' + nv.lo + '-' + nv.hi + ' ft. Legs slope toward the ground. Signal radiates upward for ionosphere bounce.',
+      height: qwFt.toFixed(1) + ' ft per leg — center ' + nv.lo + '-' + nv.hi + ' ft up',
       buildSteps: [
         'Cut two legs each ' + qwFt.toFixed(1) + ' ft.',
         'Connect to SO-239 center feed point.',
-        'Raise center support to 8-10 ft MAX. Higher defeats NVIS.',
+        'Raise the center support to ' + nv.lo + '-' + nv.hi + ' ft (0.1-0.25 wavelength). No higher.',
         'Stake both legs to ground with insulators.',
         'Run coax from center feed to Harris radio.',
         'Use 2-10 MHz. Confirm target is within 500 km for NVIS to work.',
@@ -852,8 +890,10 @@ function getAntennaRecommendations(distKm, freqMHz, vf, terrain) {
     vertical: {
       name: 'QUARTER-WAVE VERTICAL',
       imageKey: 'vertical',
-      description: 'Vertical radiating element 1/4 wave tall with 4 ground radials. Omnidirectional. Low-angle radiation for DX.',
-      pros: 'Omnidirectional. Low takeoff angle. Good for DX when elevation is limited.',
+      description: 'Vertical radiating element 1/4 wave tall with 4 ground radials. Omnidirectional.' + (zone === 'groundwave'
+        ? ' On a ground-wave shot this is the antenna to have, at both ends. The radio\u2019s own whip is a short version of it.'
+        : ' Low-angle radiation for DX.'),
+      pros: zone === 'groundwave' ? 'Omnidirectional. Feeds the ground wave, which horizontal wires do not.' : 'Omnidirectional. Low takeoff angle. Good for DX when elevation is limited.',
       cons: 'Requires 4 ground radials. Vertical orientation — visible and tall.',
       angleNote: 'Radiates omnidirectionally at low angle. Ground radials are critical — no radials = poor performance.',
       height: qwFt.toFixed(1) + ' ft (' + qwM.toFixed(2) + ' m) vertical element + 4 radials each ' + qwFt.toFixed(1) + ' ft',
@@ -898,11 +938,11 @@ function getAntennaRecommendations(distKm, freqMHz, vf, terrain) {
       buildSteps: [
         'Cut total wire = perimeter of full-wave loop: ' + (wl * 1.005 * 3.28084).toFixed(1) + ' ft (' + (wl * 1.005).toFixed(2) + ' m). This is the full wavelength × 1.005 loop correction.',
         'Each side of the equilateral triangle = ' + (wl * 1.005 / 3 * 3.28084).toFixed(1) + ' ft (' + (wl * 1.005 / 3).toFixed(2) + ' m).',
-        'Choose orientation: APEX UP (most common) for DX with horizontal polarization, or APEX DOWN for NVIS.',
+        'Choose orientation: APEX UP (most common, one support) or APEX DOWN (two supports). The feed point below sets the polarization.',
         'Hoist apex point to ≈' + (wl * 1.005 / 3 * Math.sin(Math.PI / 3) * 3.28084 + 5).toFixed(0) + '–' + (wl * 1.005 / 3 * Math.sin(Math.PI / 3) * 3.28084 + 10).toFixed(0) + ' ft (side length × sin 60° above the bottom corners) using a single tall support (tree, mast).',
         'Anchor the two bottom corners to ground stakes spaced ' + (wl * 1.005 / 3 * 3.28084).toFixed(1) + ' ft apart, each ~5–10 ft above ground.',
         'Form the triangle. Use insulators at all 3 corners.',
-        'Feed point options: at a bottom corner = horizontal polarization (good DX); at middle of bottom side = vertical polarization (good NVIS for apex-down config).',
+        'Feed point options (apex up): middle of the bottom side = horizontal polarization, fires upward, good for NVIS. A bottom corner = mostly vertical polarization, lower angle, good for DX.',
         'Use 4:1 balun (loop impedance ~120 ohms) → 50 ohm coax. Or use 75-ohm coax direct with 1:1 choke balun.',
         'Connect coax from balun to Harris radio. Tune ATU if SWR > 2:1.',
       ],
@@ -910,7 +950,7 @@ function getAntennaRecommendations(distKm, freqMHz, vf, terrain) {
   };
 
   var zoneAntennas = {
-    groundwave: ['invertedv', 'nvis_dipole', 'delta_loop'],
+    groundwave: ['vertical', 'gw_wire'],
     nvis: ['nvis_dipole', 'nvis_invertedv', 'delta_loop'],
     singlehop: ['invertedv', 'dipole', 'sloper', 'efhw', 'delta_loop'],
     mediumdx: ['sloper', 'efhw', 'longwire', 'delta_loop'],
@@ -1245,59 +1285,53 @@ function UpdateBanner() {
     );
   }
 
+  // Never delete the copy that works (v1.69). This used to prove the server
+  // answered, then unregister the worker, delete every cache and reload — and
+  // if signal dropped in the second after the check, the phone was left with
+  // no app at all. The browser already knows how to do this safely: it
+  // downloads the whole new version alongside the old one and only offers it
+  // once every file is in. So: ask it to look, wait for the complete copy, tell
+  // that copy to take over, reload. Any failure leaves the current version
+  // exactly as it was.
   function doUpdate() {
     if (busy) return;
-    // Never nuke the caches without a LIVE connection. Deleting the service
-    // worker and every cache with no reachable server strips the only copy of
-    // the app and the reload has nothing to serve — a bricked install in the
-    // field. navigator.onLine is NOT that check: it only says an interface is
-    // up. A hotspot with no backhaul, a captive portal, a dead base LAN all
-    // read onLine===true (Iris B1). So prove the server answers — fetch the
-    // same version.json the banner is built on — and only then wipe.
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      setOffline(true);   // fast path: certainly offline, skip the probe
-      return;
-    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { setOffline(true); return; }
     setOffline(false);
     setBusy(true);
-    var reload = function() { try { window.location.reload(); } catch (e) {} };
-    function wipeAndReload() {
-      try {
-        var jobs = [];
-        if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
-          jobs.push(navigator.serviceWorker.getRegistrations().then(function(regs) {
-            return Promise.all(regs.map(function(r) { return r.unregister(); }));
-          }));
-        }
-        if (window.caches && caches.keys) {
-          jobs.push(caches.keys().then(function(keys) {
-            return Promise.all(keys.map(function(k) { return caches.delete(k); }));
-          }));
-        }
-        Promise.all(jobs).then(reload, reload);
-        setTimeout(reload, 4000); // safety net if a promise hangs
-      } catch (e) { reload(); }
-    }
-    var probe;
-    try {
-      probe = fetch(import.meta.env.BASE_URL + 'version.json?t=' + Date.now(), { cache: 'no-store' });
-    } catch (e) { probe = Promise.reject(e); }
-    // r.ok alone is NOT proof the server answered: a captive portal
-    // intercepts arbitrary URLs and returns 200 with its LOGIN PAGE — the
-    // exact field condition this probe exists for (Iris R3-1). Only a
-    // response that parses as the real version.json (JSON with a version
-    // field, same as the arming path) authorizes the wipe.
-    probe.then(function(r) {
-      if (!r || !r.ok) { setBusy(false); setOffline(true); return; }
-      r.json().then(function(j) {
-        if (j && j.version) { wipeAndReload(); return; }
-        setBusy(false); setOffline(true);
-      }, function() {
-        setBusy(false); setOffline(true);
-      });
-    }, function() {
-      setBusy(false); setOffline(true);
-    });
+    var done = false;
+    var fail = function() { if (!done) { done = true; setBusy(false); setOffline(true); } };
+    var reload = function() { if (!done) { done = true; try { window.location.reload(); } catch (e) { /* ignore */ } } };
+    // Prove the real site answers first: a captive portal returns 200 with its
+    // login page for anything, so only a parsed version.json counts.
+    fetch(import.meta.env.BASE_URL + 'version.json?t=' + Date.now(), { cache: 'no-store' })
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .then(function(j) {
+        if (!j || !j.version) { fail(); return null; }
+        var sw = navigator.serviceWorker;
+        // No offline copy on this browser: nothing to protect, just reload.
+        if (!sw || !sw.getRegistration) { reload(); return null; }
+        return sw.getRegistration().then(function(reg) {
+          if (!reg || !reg.active) { reload(); return null; }
+          sw.addEventListener('controllerchange', reload);
+          var takeOver = function(w) { w.postMessage({ type: 'SKIP_WAITING' }); };
+          var follow = function(w) {
+            if (!w) return false;
+            if (w.state === 'installed') { takeOver(w); return true; }
+            w.addEventListener('statechange', function() {
+              if (w.state === 'installed') takeOver(w);
+              else if (w.state === 'redundant') fail();
+              else if (w.state === 'activated') reload();
+            });
+            return true;
+          };
+          setTimeout(fail, 10 * 60 * 1000);       // a hung download, on a very slow link
+          if (follow(reg.waiting) || follow(reg.installing)) return null;
+          return reg.update().then(function() {
+            if (!follow(reg.waiting) && !follow(reg.installing)) reload();   // already current
+          });
+        });
+      })
+      .catch(fail);
   }
 
   var stepRow = function(n, bold, desc, key) {
@@ -1324,7 +1358,7 @@ function UpdateBanner() {
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button onClick={doUpdate} disabled={busy} style={{ background: T.accent, color: '#0e1409', border: 'none', borderRadius: 6, padding: '9px 16px', fontSize: '0.74rem', fontWeight: 700, letterSpacing: '0.06em', cursor: 'pointer', opacity: busy ? 0.6 : 1 }}>
-            {busy ? 'UPDATING…' : 'UPDATE NOW'}
+            {busy ? 'DOWNLOADING…' : 'UPDATE NOW'}
           </button>
           <button onClick={function() { setStepsOpen(!stepsOpen); }} style={{ background: stepsOpen ? T.accentDim : T.surfaceHi, color: T.textPrim, border: '1px solid ' + T.borderHi, borderRadius: 6, padding: '9px 12px', fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.06em', cursor: 'pointer' }}>
             {stepsOpen ? 'HIDE STEPS' : 'STEPS'}
@@ -1332,14 +1366,14 @@ function UpdateBanner() {
         </div>
         {offline && (
           <div style={{ color: T.warn, fontSize: '0.72rem', marginTop: 8, lineHeight: 1.5, flexBasis: '100%' }}>
-            {'Can\u2019t reach the update server — you may be offline, on a captive portal, or on a link with no internet behind it. Updating clears the app\u2019s stored copy, and with nothing to reload from it is held until the server answers. The version you have keeps working.'}
+            {'Can\u2019t reach the update server, or the download did not finish. You may be offline, on a captive portal, or on a link with no internet behind it. Nothing was changed: the version you have keeps working. Try again on a better link.'}
           </div>
         )}
       </div>
 
       {stepsOpen && (
         <div style={{ marginTop: 14 }}>
-          {stepRow(1, 'Tap UPDATE NOW', 'the app clears its stored copy and reloads with the new version. Usually this is all you need.', 'u1')}
+          {stepRow(1, 'Tap UPDATE NOW', 'the app downloads the whole new version, then switches to it. The one you have stays until the new one is complete.', 'u1')}
           {stepRow(2, 'Verify', 'this banner disappears and the footer shows v' + remoteVer + '. If so — done.', 'u2')}
           {stepRow(3, 'Still old? Refresh the actual website', 'open https://tzeke000.github.io/hfcal/ in your phone browser (Safari / Chrome) and pull down to refresh the page.', 'u3')}
           {stepRow(4, 'Remove the old app icon', 'press and hold the HF Antenna icon on your home screen → Remove App / Uninstall. Your data is not affected.', 'u4')}
@@ -1353,26 +1387,16 @@ function UpdateBanner() {
 // Read the last space-weather reading the app cached (written by SpaceWxCard).
 // Returns null when the app has never been online — callers fall back to the
 // documented default solar activity so everything still works offline.
-function cachedSFI() {
-  try {
-    var raw = localStorage.getItem(SPACEWX_CACHE_KEY);
-    if (!raw) return null;
-    var v = JSON.parse(raw);
-    return (v && typeof v.sfi === 'number') ? v.sfi : null;
-  } catch (e) { return null; }
+function cachedWx() {
+  try { return usableReading(JSON.parse(localStorage.getItem(SPACEWX_CACHE_KEY) || 'null'), Date.now()); }
+  catch (e) { return usableReading(null, 0); }
 }
+function cachedSFI() { return cachedWx().sfi; }
 
 // The planetary K-index from the same cache — it drives auroral absorption on
 // high-latitude paths. Null (never been online) means the advisor assumes
 // quiet and adds no auroral term, which is the pre-v1.50 behaviour exactly.
-function cachedKp() {
-  try {
-    var raw = localStorage.getItem(SPACEWX_CACHE_KEY);
-    if (!raw) return null;
-    var v = JSON.parse(raw);
-    return (v && typeof v.kp === 'number') ? v.kp : null;
-  } catch (e) { return null; }
-}
+function cachedKp() { return cachedWx().kp; }
 
 // ── SEASON / MONTH SELECTOR ───────────────────────────────────────────────────
 // The ionosphere is seasonal, and the season that matters is the one at each
@@ -1541,6 +1565,16 @@ function PowerSelector({ watts, onWatts }) {
 // than a picker: "will the frequency I was given actually close this path at
 // this time?" Collapsed by default — it is an aid, not part of the main flow.
 // Runs entirely offline (see freqAdvisor.js).
+// The verdict for a shot that travels along the ground (v1.69).
+export function groundWaveVerdict(freqMHz) {
+  if (!(freqMHz > 0)) return null;
+  return freqMHz <= 10
+    ? { ok: true, code: 'good', label: 'GROUND WAVE — OK',
+        note: 'This shot runs along the ground, so the sky does not limit it. Lower goes farther. Vertical antennas at both ends.' }
+    : { ok: true, code: 'low', label: 'GROUND WAVE — LOWER IS BETTER',
+        note: 'This shot runs along the ground, so the MUF does not limit it, but ground wave fades fast above 10 MHz. If you have a lower assigned frequency, use it.' };
+}
+
 function FreqCheckPanel({ results, freqStr, month, onMonth, pathCtx, txWatts, onWatts }) {
   var [open, setOpen] = useState(false);
   var [hourMode, setHourMode] = useState('now');
@@ -1580,7 +1614,10 @@ function FreqCheckPanel({ results, freqStr, month, onMonth, pathCtx, txWatts, on
     });
   }
 
-  var v = assess && assess.verdict;
+  // MUF and LUF are limits on SKYWAVE. A ground-wave shot never touches the
+  // ionosphere, and used to be told "ABOVE MUF" and "PATH CLOSED" (v1.69).
+  var isGW = !!(results && results.directive.zone === 'groundwave');
+  var v = assess && (isGW ? groundWaveVerdict(freqMHz) : assess.verdict);
   var statusColor = !v ? T.textMute : (v.ok ? (v.code === 'good' ? T.accent : '#c8a24a') : T.warn);
 
   var hourOpts = [{ v: 'now', l: 'Now (' + String(Math.floor(nowUTC)).padStart(2, '0') + 'Z)' }];
@@ -1618,6 +1655,7 @@ function FreqCheckPanel({ results, freqStr, month, onMonth, pathCtx, txWatts, on
             Time of Day (UTC / Zulu)
           </label>
           <select
+            aria-label="Time of day (UTC)"
             value={hourMode}
             onChange={function(e) { setHourMode(e.target.value); }}
             style={{ width: '100%', padding: '9px 10px', background: T.bg, color: T.textPrim, border: '1.5px solid ' + T.border, borderRadius: 5, fontSize: '0.8rem', marginBottom: 10 }}
@@ -1655,7 +1693,13 @@ function FreqCheckPanel({ results, freqStr, month, onMonth, pathCtx, txWatts, on
                 </div>
               </div>
 
-              {assess.auroral && (
+              {isGW && (
+                <div style={{ color: T.textBody, fontSize: '0.74rem', lineHeight: 1.55, marginBottom: 8 }}>
+                  The LUF, FOT and MUF above are for bouncing off the sky. They only matter here if you switch both ends to NVIS.
+                </div>
+              )}
+
+              {!isGW && assess.auroral && (
                 <div style={{ background: '#2a1a10', border: '1px solid #7a5528', borderLeft: '3px solid #c48a2e', borderRadius: 6, padding: '10px 12px', marginBottom: 8 }}>
                   <div style={{ color: '#e0c063', fontWeight: 700, fontSize: '0.74rem', letterSpacing: '0.06em', marginBottom: 3 }}>
                     {'AURORAL ABSORPTION — Kp ' + assess.auroral.kp.toFixed(1)}
@@ -1677,7 +1721,7 @@ function FreqCheckPanel({ results, freqStr, month, onMonth, pathCtx, txWatts, on
                 </div>
               )}
 
-              {assess.pathClosed && (
+              {!isGW && assess.pathClosed && (
                 <div style={{ background: '#2a1410', border: '1px solid #7a3428', borderLeft: '3px solid #c4442e', borderRadius: 6, padding: '10px 12px', marginBottom: 8 }}>
                   <div style={{ color: '#ff9b86', fontWeight: 700, fontSize: '0.74rem', letterSpacing: '0.06em', marginBottom: 3 }}>
                     PATH CLOSED AT THIS POWER
@@ -1700,7 +1744,7 @@ function FreqCheckPanel({ results, freqStr, month, onMonth, pathCtx, txWatts, on
                       distKm: results.geo.distKm, txWatts: txWatts, month: month, sfi: cachedSFI(), kp: cachedKp(),
                     }, utcHour);
                     var msg = w
-                      ? 'Opens \u2248' + String(Math.floor(w.utcHour)).padStart(2, '0') + '00Z \u2014 in about '
+                      ? 'Opens \u2248' + hhmm(w.utcHour).replace(':', '') + 'Z \u2014 in about '
                         + (w.inHours === 1 ? '1 hour' : w.inHours + ' hours') + ' at this power.'
                       : 'Stays closed all day at ' + assess.txWatts + ' W \u2014 more power or a shorter path is the only fix.';
                     return (
@@ -1857,7 +1901,9 @@ function SpaceWxCard({ freqMHz, zone }) {
       try {
         var raw = localStorage.getItem(SPACEWX_CACHE_KEY);
         var cached = raw ? JSON.parse(raw) : null;
-        if (cached && cached.fetchedAt && Date.now() - cached.fetchedAt < SPACEWX_FRESH_MS) return;
+        // Fresh only if BOTH are: a missing flux must keep being asked for.
+        if (cached && cached.v === 2 && Date.now() - cached.sfiAt < SPACEWX_FRESH_MS
+            && Date.now() - cached.kpAt < SPACEWX_FRESH_MS) return;
       } catch (e) { /* cache unreadable — fetch anyway */ }
       if (typeof fetch !== 'function') return;
       Promise.allSettled([
@@ -1870,11 +1916,9 @@ function SpaceWxCard({ freqMHz, zone }) {
         if (!flux && !kidx) return; // offline/blocked — keep whatever we had
         var prev = null;
         try { prev = JSON.parse(localStorage.getItem(SPACEWX_CACHE_KEY) || 'null'); } catch (e) { /* none */ }
-        var next = {
-          sfi: flux ? flux.sfi : (prev ? prev.sfi : null),
-          kp: kidx ? kidx.kp : (prev ? prev.kp : null),
-          fetchedAt: Date.now(),
-        };
+        // An old-format flux cannot be dated, so it is not carried forward.
+        if (prev && prev.v !== 2) prev = { kp: prev.kp, kpAt: prev.fetchedAt };
+        var next = mergeReading(prev, flux, kidx, Date.now());
         // Store first, then announce: listeners re-read storage when they render.
         try { localStorage.setItem(SPACEWX_CACHE_KEY, JSON.stringify(next)); } catch (e) { /* card still shows it */ }
         setWx(next);
@@ -1892,13 +1936,17 @@ function SpaceWxCard({ freqMHz, zone }) {
   // the network silently vanishing is the wrong answer: the operator never
   // learns the feature exists, or that the advisor is running on an assumed
   // solar figure rather than a measured one. Say so instead.
-  if (!wx || (wx.sfi == null && wx.kp == null)) {
+  // Only what is still worth using (v1.69): flux up to one solar rotation old,
+  // Kp up to 12 hours. The verdicts read the same function, so the card can
+  // never show one number while the answers use another.
+  var use = usableReading(wx, Date.now());
+  if (use.sfi == null && use.kp == null) {
     return (
       <div className="usmc-card" style={{ marginBottom: 14, borderLeft: '3px solid ' + T.border }}>
         <div style={{ color: T.textPrim, fontWeight: 700, fontSize: '0.84rem', letterSpacing: '0.04em' }}>
           Space Weather
         </div>
-        <div style={{ color: T.textMute, fontSize: '0.72rem', marginTop: 2 }}>NO READING — OFFLINE</div>
+        <div style={{ color: T.textMute, fontSize: '0.72rem', marginTop: 2 }}>NO CURRENT READING</div>
         <div style={{ color: T.textBody, fontSize: '0.76rem', lineHeight: 1.55, marginTop: 8 }}>
           {'Running on an assumed mid-cycle solar figure (SSN ' + DEFAULT_SSN + '), which is what keeps '
             + 'every number on this screen working with no connection. Connect once and the app '
@@ -1908,16 +1956,15 @@ function SpaceWxCard({ freqMHz, zone }) {
     );
   }
 
-  var sfiInfo = wx.sfi != null ? interpretSFI(wx.sfi) : null;
-  var kpInfo = wx.kp != null ? interpretKp(wx.kp) : null;
-  var advice = spaceWxAdvice({ sfi: wx.sfi, kp: wx.kp, freqMHz: freqMHz, zone: zone });
+  var sfiInfo = use.sfi != null ? interpretSFI(use.sfi) : null;
+  var kpInfo = use.kp != null ? interpretKp(use.kp) : null;
+  var advice = spaceWxAdvice({ sfi: use.sfi, kp: use.kp, freqMHz: freqMHz, zone: zone });
   var degraded = (kpInfo && kpInfo.degraded) || advice.length > 0;
 
-  var ageMin = wx.fetchedAt ? (Date.now() - wx.fetchedAt) / 60000 : null;
-  var ageLabel = ageMin == null ? 'NOAA SWPC'
-    : ageMin < 30 ? 'LIVE · NOAA SWPC'
-    : ageMin < 120 ? 'CACHED ' + Math.round(ageMin) + ' MIN AGO · NOAA SWPC'
-    : 'CACHED ' + Math.round(ageMin / 60) + ' H AGO · NOAA SWPC';
+  // Each reading states its own age: the two feeds fail separately, and one
+  // shared label called a months-old flux LIVE because Kp had just arrived.
+  var now = Date.now();
+  var ageStyle = { color: T.textMute, fontSize: '0.56rem', fontWeight: 700, letterSpacing: '0.06em', marginTop: 3 };
 
   var cellStyle = { background: T.bg, border: '1px solid ' + T.border, borderRadius: 6, padding: '9px 12px' };
 
@@ -1925,26 +1972,29 @@ function SpaceWxCard({ freqMHz, zone }) {
     <div className="usmc-card" style={{ marginBottom: 14, borderLeft: '3px solid ' + (degraded ? T.warn : T.accent) }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 6 }}>
         <div className="usmc-section-label" style={{ marginBottom: 8 }}>Space Weather</div>
-        <div style={{ color: T.textMute, fontSize: '0.58rem', fontWeight: 700, letterSpacing: '0.1em' }}>{ageLabel}</div>
+        <div style={{ color: T.textMute, fontSize: '0.58rem', fontWeight: 700, letterSpacing: '0.1em' }}>NOAA SWPC</div>
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 10 }}>
-        {wx.sfi != null && (
+        {use.sfi != null && (
           <div style={cellStyle}>
             <div style={{ color: T.textMute, fontSize: '0.58rem', fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase', marginBottom: 3 }}>Solar Flux (SFI)</div>
-            <div style={{ color: T.textPrim, fontWeight: 700, fontSize: '1.05rem' }}>{Math.round(wx.sfi)}</div>
+            <div style={{ color: T.textPrim, fontWeight: 700, fontSize: '1.05rem' }}>{Math.round(use.sfi)}</div>
             <div style={{ color: T.accentText, fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.06em' }}>{sfiInfo.label}</div>
+            <div style={ageStyle}>{ageLabel(use.sfiAt, now)}</div>
           </div>
         )}
-        {wx.kp != null && (
+        {use.kp != null && (
           <div style={cellStyle}>
             <div style={{ color: T.textMute, fontSize: '0.58rem', fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase', marginBottom: 3 }}>Geomagnetic (Kp)</div>
-            <div style={{ color: kpInfo.degraded ? T.warn : T.textPrim, fontWeight: 700, fontSize: '1.05rem' }}>{wx.kp.toFixed(1)}</div>
+            <div style={{ color: kpInfo.degraded ? T.warn : T.textPrim, fontWeight: 700, fontSize: '1.05rem' }}>{use.kp.toFixed(1)}</div>
             <div style={{ color: kpInfo.degraded ? T.warn : T.accentText, fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.06em' }}>{kpInfo.label}</div>
+            <div style={ageStyle}>{ageLabel(use.kpAt, now)}</div>
           </div>
         )}
       </div>
       <div style={{ color: T.textBody, fontSize: '0.78rem', lineHeight: 1.55 }}>
         {sfiInfo && <div>{sfiInfo.note}</div>}
+        {!sfiInfo && <div>{'No current solar flux reading — using the assumed mid-cycle sun (SSN ' + DEFAULT_SSN + ') for the MUF.'}</div>}
         {kpInfo && <div style={{ marginTop: 3, color: kpInfo.degraded ? T.warn : T.textBody }}>{kpInfo.note}</div>}
       </div>
       {advice.map(function(a, i) {
@@ -2163,7 +2213,7 @@ function AboutBanner() {
                     <div style={{ marginTop: 4 }}>{'▸  Long shots are checked at EVERY ionospheric bounce, not just the middle — the weakest bounce caps the path, and on a 10,000 km shot that can be a different hemisphere in the opposite season.'}</div>
                     <div style={{ marginTop: 4 }}>{'▸  Arctic paths measured, not assumed — a latitude sweep to 80° plus five real transpolar circuits, through polar day AND polar night. That measurement found a real fault: a safety check meant to catch a corrupted file was instead overruling good polar data with a rougher estimate, and every time it fired the answer came out 46% low. Fixed — error above 60° went from 7.9% to 5.5%, and through polar night from 15.3% to 5.9%, with no change at mid-latitude.'}</div>
                     <div style={{ marginTop: 4 }}>{'▸  Known weak spots, stated up front: paths near the magnetic equator are the least accurate, above 80° is the next weakest and runs slightly high, auroral absorption is now modelled from NOAA’s Kp but its severity rests on a single literature anchor rather than a measurement — VOACAP has no storm term to check it against, so treat a storm warning as “expect trouble” rather than a number; your coordinates never leave the device \u2014 the app stores your last position locally so it is there when you open it cold, and since v1.29 an embedded host has to be explicitly authorised before it can read even that; CLEAR SAVED DATA wipes it. And the LUF (lowest usable frequency) has its shape measured but not its scale — treat it as the softest number here. The PATH CLOSED warning was checked against VOACAP over 6,912 cases and never fired falsely, but it only asks whether the ionosphere leaves a window open; it does not check whether your power and antenna can fill it. Measuring it found that the app had been charging a 2,500 km shot the same absorption as a shot across the valley; on long daytime paths the floor it used to quote was far too low.'}</div>
-                    <div style={{ marginTop: 4 }}>{'▸  369 automated tests pin every formula so the physics cannot drift as the app changes, plus 90 more that build the app and drive it in a browser — run twice, once against the exact build that deploys — because every bug ever reported from actual use was in the screen, not the math, so the screen is tested too. That suite was proved by putting real reported bugs back in and confirming it caught them.'}</div>
+                    <div style={{ marginTop: 4 }}>{'▸  385 automated tests pin every formula so the physics cannot drift as the app changes, plus 102 more that build the app and drive it in a browser — run twice, once against the exact build that deploys — because every bug ever reported from actual use was in the screen, not the math, so the screen is tested too. That suite was proved by putting real reported bugs back in and confirming it caught them.'}</div>
                   </div>
                   The full study, the raw comparison data, and the scripts to re-run the whole thing are published with the source. <strong style={{ color: T.accentText }}>Don't take my word for it — run it yourself.</strong>
                 </div>
@@ -2602,7 +2652,10 @@ function InvVGeoCalc({ legMeters, isNVIS, suggestedApexFt, legEndM }) {
   // leg angle from horizontal = asin(apexH / legLen)
   // stake distance from pole base = cos(legAngle) * legLen
   // apex angle (between legs) = 180 - 2*legAngle (deg from horiz)
-  // takeoff angle: for wire antennas roughly 90 - legAngle (elevation above horizon)
+  // takeoff angle: set by HEIGHT — first lobe at asin(wl / 4h), straight up
+  // until the apex passes a quarter wave. The same formula as the Optimal Apex
+  // Height box on this card (v1.69; it used to read 90 minus the leg slope,
+  // so the two boxes disagreed and lowering the apex "lowered" the angle).
 
   var legFt = legMeters * 3.28084;
   var defaultApexFt = isNVIS ? 9 : 25;
@@ -2644,18 +2697,18 @@ function InvVGeoCalc({ legMeters, isNVIS, suggestedApexFt, legEndM }) {
   var stakeM = valid ? (Math.cos(legAngleDeg * Math.PI / 180) * legMeters) : null;
   var spreadFt = valid ? stakeFt * 2 : null;
   var spreadM = valid ? stakeM * 2 : null;
-  var takeoffDeg = valid ? (90 - legAngleDeg) : null;
+  var takeoffDeg = valid ? (apexM <= legMeters ? 90 : Math.asin(legMeters / apexM) * 180 / Math.PI) : null;
 
   // Status
   var status = null;
   if (valid) {
     if (isNVIS) {
-      if (apexFt > 12) status = { color: T.warn, msg: 'WARNING: Apex too high for NVIS. Max ~10-12 ft. Signal will NOT go straight up.' };
+      if (apexM > legMeters * 1.05) status = { color: T.warn, msg: 'Too high for NVIS: past a quarter wave (' + legFt.toFixed(0) + ' ft) the signal stops going straight up.' };
       else if (apexAngleDeg < 70) status = { color: '#a87a4a', msg: 'Apex angle < 70° — legs too steep, signal cancellation risk.' };
-      else status = { color: T.accent, msg: 'GOOD — apex angle ' + apexAngleDeg.toFixed(1) + '°. Steep legs push signal straight up (≈' + takeoffDeg.toFixed(0) + '° takeoff). NVIS effective.' };
+      else status = { color: T.accent, msg: 'GOOD — apex angle ' + apexAngleDeg.toFixed(1) + '°. Below a quarter wave, so it fires straight up. NVIS effective.' };
     } else {
-      if (apexAngleDeg < 70) status = { color: T.warn, msg: 'Apex angle < 70° — legs near-vertical, signal cancellation risk. Raise apex or shorten leg ends.' };
-      else if (apexAngleDeg > 110) status = { color: T.textMute, msg: 'Apex angle > 110° — nearly flat dipole. Increase apex height.' };
+      if (apexAngleDeg < 70) status = { color: T.warn, msg: 'Apex angle < 70° — legs near-vertical, signal cancellation risk. Lower the apex or move the stakes out.' };
+      else if (apexAngleDeg > 110) status = { color: T.textMute, msg: 'Apex angle > 110° — nearly a flat dipole. Fine if that is all the height you have.' };
       else status = { color: T.accent, msg: 'GOOD — apex angle ' + apexAngleDeg.toFixed(1) + '° (≈' + takeoffDeg.toFixed(0) + '° takeoff). Optimal 90°.' };
     }
   }
@@ -2934,7 +2987,7 @@ function AntennaCard({ antenna, freq, wireType, wireLabel, vf, primary, distKm, 
   }
   var apexInfo = plan && plan.kind === 'apex' ? plan : null;
   var nvisInfo = plan && plan.kind === 'nvis' ? plan : null;
-  var showGroundwaveNote = isGroundwavePath && (isInvV || isFlatDipole || isNVISType);
+  var showGroundwaveNote = isGroundwavePath;
   var apexLabel = isInvV ? 'Apex height' : 'Support height';
   var apexTitle = isInvV ? 'Optimal Apex Height' : 'Optimal Support Height';
 
@@ -3001,12 +3054,12 @@ function AntennaCard({ antenna, freq, wireType, wireLabel, vf, primary, distKm, 
         {showGroundwaveNote && (
           <div style={{ marginTop: 12, background: T.bg, border: '1px solid ' + T.border, borderLeft: '3px solid ' + T.accent, borderRadius: 6, padding: '11px 13px' }}>
             <div style={{ color: T.accentText, fontSize: '0.6rem', fontWeight: 700, letterSpacing: '0.1em', marginBottom: 8, textTransform: 'uppercase' }}>
-              Ground-Wave Height
+              Ground Wave
             </div>
             <div style={{ color: T.textBody, fontSize: '0.82rem', lineHeight: 1.7 }}>
-              <div>{'Keep the wire '}<span style={{ color: T.textPrim, fontWeight: 700 }}>3–6 ft</span>{' above ground.'}</div>
+              <div>{antenna.isGwWire ? 'Point the ' : 'Stand it '}<span style={{ color: T.textPrim, fontWeight: 700 }}>{antenna.isGwWire ? 'END' : 'STRAIGHT UP'}</span>{antenna.isGwWire ? ' of the wire at the other station.' : ', and have the other station use a vertical too.'}</div>
               <div style={{ color: T.textMute, fontSize: '0.74rem', marginTop: 3 }}>
-                {Math.round(distKm) + ' km path is ground-wave range: the signal follows the surface, so takeoff-angle height optimization does not apply. Maximize wire length, minimize height.'}
+                {Math.round(distKm) + ' km path is ground-wave range: the signal follows the surface, so there is no takeoff angle to aim for.'}
               </div>
             </div>
           </div>
@@ -3018,10 +3071,10 @@ function AntennaCard({ antenna, freq, wireType, wireLabel, vf, primary, distKm, 
               NVIS Height
             </div>
             <div style={{ color: T.textBody, fontSize: '0.82rem', lineHeight: 1.7 }}>
-              <div>{'Keep center at '}<span style={{ color: T.textPrim, fontWeight: 700 }}>8–10 ft</span>{' — do not raise higher.'}</div>
+              <div>{'Hang it '}<span style={{ color: T.textPrim, fontWeight: 700 }}>{nvisHeightFt(freq).lo + '–' + nvisHeightFt(freq).hi + ' ft'}</span>{' up — no higher.'}</div>
               <div style={{ color: T.textMute, fontSize: '0.74rem', marginTop: 3 }}>
                 {Math.round(distKm) + ' km path is NVIS range: the signal must go nearly straight up. '
-                  + 'Distance-based height optimization does not apply — stay well under 0.1 λ (≈' + nvisInfo.tenthWlFt.toFixed(0) + ' ft) so vertical radiation dominates.'}
+                  + 'That is 0.1 to 0.25 λ at this frequency. Below it the ground soaks up power; above it the signal stops going straight up.'}
               </div>
             </div>
           </div>
@@ -3133,27 +3186,48 @@ export default function HFCalc() {
   // Lazy initialisers: read storage once at start-up, not on every render.
   var [loc1, setLoc1] = useState(function() { return loadCachedLocs().loc1; });
   var [loc2, setLoc2] = useState(function() { return loadCachedLocs().loc2; });
-  var [freq, setFreq] = useState('7.3');
+  // The operator's own settings from last time (v1.69) — see src/lib/prefs.js.
+  var [prefs0] = useState(function() { return loadPrefs(WIRE_CORES, WIRE_GAUGES); });
+  var [freq, setFreq] = useState(prefs0.freq || '7.3');
   // wireType is kept for legacy state shape compatibility, but the source of
   // truth for the new physics is (wireCore, wireGauge).
   var [wireType, setWireType] = useState('copper');
-  var [wireCore, setWireCore] = useState('copper_bare');
-  var [wireGauge, setWireGauge] = useState('14');
-  var [customGauge, setCustomGauge] = useState(''); // user-typed AWG value
+  var [wireCore, setWireCore] = useState(prefs0.wireCore || 'copper_bare');
+  var [wireGauge, setWireGauge] = useState(prefs0.wireGauge || '14');
+  var [customGauge, setCustomGauge] = useState(prefs0.customGauge || ''); // user-typed AWG value
   // Leg-end height: how high the inverted-V / dipole leg ends sit above ground.
   // Stored as a raw input string + unit; the canonical value (legEndHeight, in
   // meters) is derived below and fed into the per-antenna apex-height optimizer.
   // Default 3 inches (0.0762 m).
-  var [legEndStr, setLegEndStr] = useState('3');
-  var [legEndUnit, setLegEndUnit] = useState('in'); // 'in' | 'ft'
+  var [legEndStr, setLegEndStr] = useState(prefs0.legEndStr || '3');
+  var [legEndUnit, setLegEndUnit] = useState(prefs0.legEndUnit || 'in'); // 'in' | 'ft'
   var [results, setResults] = useState(null);
   var [errors, setErrors] = useState({ loc1: '', loc2: '', freq: '' });
   // Season for the propagation model. Defaults to the device's current month;
   // the operator can change it to plan ahead. Shared by the frequency check
   // and the 24-hour forecast so the two never disagree.
-  var [month, setMonth] = useState(new Date().getMonth() + 1);
+  // It FOLLOWS the calendar unless picked (v1.69): read once at start-up, an
+  // app left open over a month's end kept planning for the old one, and a June
+  // link left June behind for the next plan typed. null = follow the calendar.
+  var [monthPick, setMonth] = useState(null);
+  var monthNow = new Date().getMonth() + 1;
+  var month = monthPick || monthNow;
+  // True while the month and power on screen came with a link or a saved shot.
+  // They belong to THAT plan; typing a new location hands both back.
+  var planSettingsRef = useRef(false);
+  // The clock moves while the app sits open. Everything stamped "now" — the
+  // frequency check, SAVE, the truth log's prediction — is worked out at
+  // render, so an idle app used to log a prediction hours old.
+  var [, setMinute] = useState(0);
+  useEffect(function() {
+    function tick() { if (document.visibilityState !== 'hidden') setMinute(function(n) { return n + 1; }); }
+    var id = setInterval(tick, 60000);
+    document.addEventListener('visibilitychange', tick);
+    return function() { clearInterval(id); document.removeEventListener('visibilitychange', tick); };
+  }, []);
+  var [sites, changeSites, sitesFailed] = useStoredList(SITES_KEY, loadSites, persistSites);
   // Transmit power. Only affects the LUF — see PowerSelector.
-  var [txWatts, setTxWatts] = useState(DEFAULT_TX_WATTS);
+  var [txWatts, setTxWatts] = useState(prefs0.txWatts || DEFAULT_TX_WATTS);
 
   // The ionospheric lookup table is a precached asset rather than inlined
   // JavaScript, so it costs nothing to parse and works offline through the
@@ -3313,6 +3387,8 @@ export default function HFCalc() {
         apexFt: _plan && _plan.kind === 'apex' ? _plan.apexFt : null,
         apexM: _plan && _plan.kind === 'apex' ? _plan.apexM : null,
         feasible: _plan && _plan.kind === 'apex' ? _plan.feasible : null,
+        hang: _kind === 'nvis' && results.directive.nvisFt
+          ? results.directive.nvisFt.lo + '-' + results.directive.nvisFt.hi + ' ft above ground' : null,
       },
       freqCheck: _fc ? { luf: _fc.luf, muf: _fc.muf, fot: _fc.fot,
                          // The card used to quote a LUF without the power that
@@ -3330,7 +3406,9 @@ export default function HFCalc() {
                          // reproducible data point instead of an anecdote.
                          sfi: cachedSFI(), kp: cachedKp(),
                          auroralDb30: _fc.auroral ? _fc.auroral.absorptionDb30 : null,
-                         verdictLabel: _fc.verdict ? _fc.verdict.label : null } : null,
+                         verdictLabel: results.directive.zone === 'groundwave'
+                           ? (groundWaveVerdict(results.freq) || {}).label
+                           : (_fc.verdict ? _fc.verdict.label : null) } : null,
       appVersion: APP_VERSION,
     };
   }
@@ -3465,6 +3543,7 @@ export default function HFCalc() {
     try { q = new URL(shareUrl(shot, 'https://hfcal.invalid/')).searchParams; } catch (e) { return false; }
     var applied = applyPlanParams(function(k) { return q.get(k); }, planSetters);
     if (!applied.complete) return false;
+    planSettingsRef.current = true;
     hasCalculatedRef.current = true;
     showResultRef.current = true;
     setRecalcTick(function(n) { return n + 1; });
@@ -3549,6 +3628,26 @@ export default function HFCalc() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [results]);
 
+  // Remember the operator's own settings once a calculation has used them. Not
+  // ones that arrived with somebody's link or a saved shot.
+  useEffect(function() {
+    if (!results || urlSuppliedLocsRef.current || planSettingsRef.current) return;
+    savePrefs({ freq: freq, wireCore: wireCore, wireGauge: wireGauge, customGauge: customGauge,
+                legEndStr: legEndStr, legEndUnit: legEndUnit, txWatts: txWatts });
+  }, [results, freq, wireCore, wireGauge, customGauge, legEndStr, legEndUnit, txWatts]);
+
+  // The operator changed a location by hand (typed, scanned or picked a site).
+  function editLoc(which, v) {
+    urlSuppliedLocsRef.current = false;
+    if (planSettingsRef.current) {
+      planSettingsRef.current = false;
+      setMonth(null);
+      setTxWatts(loadPrefs(WIRE_CORES, WIRE_GAUGES).txWatts || DEFAULT_TX_WATTS);
+    }
+    if (which === 1) setLoc1(v); else setLoc2(v);
+    setErrors(function(e) { return { loc1: which === 1 ? '' : e.loc1, loc2: which === 2 ? '' : e.loc2, freq: e.freq }; });
+  }
+
   // Live auto-recompute: once the user has calculated once, any change to the
   // locations, frequency, or wire selection re-runs the analysis (debounced)
   // so the path, antenna picks, and optimal apex height always reflect the
@@ -3593,7 +3692,7 @@ export default function HFCalc() {
       urlAppliedRef.current = true;
       var url = new URL(window.location.href);
       var applied = applyPlanParams(function(k) { return url.searchParams.get(k); }, planSetters);
-      if (applied.from || applied.to) urlSuppliedLocsRef.current = true;
+      if (applied.from || applied.to) { urlSuppliedLocsRef.current = true; planSettingsRef.current = true; }
       // ?auto=1 (or omitted with both from+to+freq) auto-runs calculate:
       // marking the session as "has calculated" lets the live-recompute effect
       // produce results as soon as the state set above flushes — no DOM poking.
@@ -3815,7 +3914,8 @@ export default function HFCalc() {
         setLegEndStr('3'); setLegEndUnit('in');
         setResults(null); setErrors({ loc1: '', loc2: '', freq: '' });
         hasCalculatedRef.current = false;
-        clearCachedLocs();
+        setMonth(null); setTxWatts(DEFAULT_TX_WATTS);
+        clearCachedLocs(); clearPrefs();
       },
     };
 
@@ -4113,10 +4213,11 @@ export default function HFCalc() {
           <LocationInput
             label="Your Location"
             value={loc1}
-            onChange={function(v) { urlSuppliedLocsRef.current = false; setLoc1(v); }}
+            onChange={function(v) { editLoc(1, v); }}
             parsed={parsed1}
             error={errors.loc1}
           />
+          <SitePicker label="your location" value={loc1} sites={sites} changeSites={changeSites} onPick={function(v) { editLoc(1, v); }} />
         </div>
 
         <div className="usmc-card" style={{ marginBottom: 16 }}>
@@ -4124,10 +4225,11 @@ export default function HFCalc() {
           <LocationInput
             label="Target Location"
             value={loc2}
-            onChange={function(v) { urlSuppliedLocsRef.current = false; setLoc2(v); }}
+            onChange={function(v) { editLoc(2, v); }}
             parsed={parsed2}
             error={errors.loc2}
           />
+          <SitePicker label="the target" value={loc2} sites={sites} changeSites={changeSites} onPick={function(v) { editLoc(2, v); }} />
         </div>
 
 
@@ -4247,6 +4349,13 @@ export default function HFCalc() {
             </div>
           </div>
         </div>
+
+        {month !== monthNow && (
+          <div data-month-note style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, background: T.bg, border: '1px solid ' + T.border, borderLeft: '3px solid ' + T.warn, borderRadius: 6, padding: '9px 12px', marginBottom: 12, color: T.textBody, fontSize: '0.78rem', lineHeight: 1.45 }}>
+            <span>{'Planning for ' + ['January','February','March','April','May','June','July','August','September','October','November','December'][month - 1] + ', not this month.'}</span>
+            <button onClick={function() { setMonth(null); }} style={{ background: T.surfaceHi, color: T.textPrim, border: '1px solid ' + T.borderHi, borderRadius: 6, padding: '6px 10px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}>USE THIS MONTH</button>
+          </div>
+        )}
 
         <button
           onClick={calculate}
@@ -4393,8 +4502,9 @@ export default function HFCalc() {
           active={tab === 'tools'}
         />
         <FreqForecastCard results={results} freqStr={freq} month={month} onMonth={setMonth} pathCtx={pathCtx} txWatts={txWatts} onWatts={setTxWatts} />
-        <SoiPanel results={results} pathCtx={pathCtx} month={month} txWatts={txWatts} cachedSFI={cachedSFI} cachedKp={cachedKp} />
-        <SavedShots currentShot={currentShot} onRecalc={recalcShot} onClearStored={function() { setLoc1(DEFAULT_LOC1); setLoc2(DEFAULT_LOC2); }} />
+        <SoiPanel isGroundWave={!!(results && results.directive.zone === 'groundwave')} results={results} pathCtx={pathCtx} month={month} txWatts={txWatts} cachedSFI={cachedSFI} cachedKp={cachedKp} />
+        <SavedShots currentShot={currentShot} onRecalc={recalcShot} onClearStored={function() { setLoc1(DEFAULT_LOC1); setLoc2(DEFAULT_LOC2); clearPrefs(); changeSites(function() { return []; }); }} />
+        <SitesCard sites={sites} changeSites={changeSites} failed={sitesFailed} />
         <TruthLog currentShot={currentShot} appVersion={APP_VERSION} />
         </div>
 
@@ -4410,6 +4520,8 @@ export default function HFCalc() {
             ['TOOLS', '24-hour forecast — when the path opens and closes.', 'tools', '24-Hour Frequency Forecast'],
             ['TOOLS', 'SOI — rank your assigned frequencies for this path.', 'tools', 'SOI — Assigned Frequencies'],
             ['TOOLS', 'Saved shots, comm cards and the QR handoff.', 'tools', 'Saved Shots & Export'],
+            ['PLAN', 'Pick or save a site by name, under each location box.', 'plan', 'YOUR STATION'],
+            ['TOOLS', 'Your list of saved sites.', 'tools', 'Saved Sites'],
             ['TOOLS', 'Field truth log — did it close, and why not.', 'tools', 'Field Truth Log'],
             ['HELP', 'Pulling grids off a DAGR, or scanning its screen.', 'help', 'Get Coords From Your DAGR'],
             ['HELP', 'Installing the app on your phone or computer (also the 📲 INSTALL button up top).', 'help', null],

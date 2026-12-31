@@ -111,8 +111,25 @@ export function reflectionPoints(lat1, lon1, lat2, lon2, hops) {
   return out;
 }
 
-export function propagationZone(distKm) {
-  if (distKm < 80) return 'groundwave';
+// How far ground wave can be relied on, km (v1.69). It used to be 80 km on
+// every path, which FM 24-18 gives as the IDEAL ceiling ("sometimes as little
+// as 3 km" in the field). The same manual puts low-power manpack sets at 30 km;
+// NEC2 models of a manpack whip pair at 20 W gave 20-25 km on average ground,
+// about 10 on dry, and 50+ dB less loss over sea water (docs/VALIDATION.md
+// Part 61). So: 30 km on average land, scaled by the ground's conductivity and
+// held to 10-50, and 200 km on a path that is essentially all sea (100 above
+// 10 MHz, where the surface wave dies off faster). Deliberately on the short
+// side: past it the app says NVIS, which works at these distances too.
+export const GROUNDWAVE_LAND_KM = 30;
+export function groundWaveReachKm(terrain, freqMHz) {
+  if (!terrain) return GROUNDWAVE_LAND_KM;
+  if ((terrain.openSeaFrac || 0) >= 0.9) return freqMHz > 10 ? 100 : 200;
+  var mult = terrain.condMSm > 0 ? groundWaveMultiplier(terrain.condMSm) : 1;
+  return Math.max(10, Math.min(50, GROUNDWAVE_LAND_KM * mult));
+}
+
+export function propagationZone(distKm, terrain, freqMHz) {
+  if (distKm < groundWaveReachKm(terrain, freqMHz)) return 'groundwave';
   if (distKm < 500) return 'nvis';
   if (distKm < 2000) return 'singlehop';
   if (distKm < 4000) return 'mediumdx';
@@ -215,6 +232,7 @@ export function calcTakeoffAngle(hopDistKm, freqMHz, layerKm, terrain, opts) {
 
   var adjustments = [];
   var finalDeg = baseDeg;
+  var clearFloor = 0;          // the angle no later adjustment may go below
 
   // 1. Mountain barrier clearance
   //
@@ -244,6 +262,7 @@ export function calcTakeoffAngle(hopDistKm, freqMHz, layerKm, terrain, opts) {
   }
   if (blocker) {
     var clearDeg = blocker.subtendedDeg + 2;    // +2° safety over the crest
+    clearFloor = clearDeg;
     if (clearDeg > finalDeg) {
       finalDeg = clearDeg;
       adjustments.push({
@@ -273,6 +292,7 @@ export function calcTakeoffAngle(hopDistKm, freqMHz, layerKm, terrain, opts) {
       });
       finalDeg = farClear;
     }
+    clearFloor = Math.max(clearFloor, farClear);
   }
   // INDEPENDENT of the clearance above: the local horizon and the scatter loss
   // of a path that spends its length in mountains are different mechanisms, and
@@ -307,6 +327,15 @@ export function calcTakeoffAngle(hopDistKm, freqMHz, layerKm, terrain, opts) {
     finalDeg *= 0.7; // shallower — signal stays in ionosphere
     finalDeg = Math.max(3, finalDeg);
     adjustments.push({ type: 'chordal', delta: null, note: 'Chordal hop possible — signal may stay within ionosphere, effective angle reduced ≈30%' });
+  }
+
+  // Clearing the ridge is not negotiable: the ocean and chordal terms above
+  // LOWER the angle, and used to take back clearance already added — a 11.4°
+  // ridge beside Kona ended at 7.3° with a note saying it was cleared (v1.69).
+  if (clearFloor > finalDeg) {
+    adjustments.push({ type: 'clearance_floor', delta: +(clearFloor - finalDeg).toFixed(1),
+      note: 'Held at ' + clearFloor.toFixed(1) + '° — any lower and the ridge blocks the signal' });
+    finalDeg = clearFloor;
   }
 
   finalDeg = Math.max(3, Math.min(85, finalDeg));

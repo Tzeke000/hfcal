@@ -11,6 +11,17 @@
 
 export const CHANGELOG = [
   {
+    version: '1.69.0', date: '2026-12-31', title: 'Better advice up close, and saved sites',
+    notes: [
+      'Short shots: the advice now says VERTICAL antennas at both ends. It used to say a low horizontal wire, which does not work for ground wave. Past about 30 km on land the app now switches you to NVIS, with a wire height that fits your frequency.',
+      'Solar readings work again. NOAA changed its format and the app had been running on a guess, or on an old reading marked LIVE.',
+      'Thousands of fake hills are gone from the terrain map, including a 3,000 m one in San Diego harbor.',
+      'Night mode is really red now.',
+      'New: SAVE SITE under each location. Name a place once, then pick it for either station.',
+      'Also fixed: comm cards print the right wire lengths, UPDATE NOW never deletes the copy you have, two open copies no longer erase each other\u2019s shots, your frequency, power and wire are remembered, and grids near the equator are accepted.',
+    ],
+  },
+  {
     version: '1.68.0', date: '2026-12-08', title: 'Asked once',
     notes: [
       'The user-list card no longer asks the same person again. On iPhone it appears in the Home Screen app, not in a Safari tab. iPhone keeps the two apart, and Safari can forget an answer after a week.',

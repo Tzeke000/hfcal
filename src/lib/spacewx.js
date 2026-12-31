@@ -7,9 +7,11 @@
 //
 // Products used (public, no key):
 //   https://services.swpc.noaa.gov/products/summary/10cm-flux.json
-//     → { "Flux": "142", "TimeStamp": "..." }
+//     → [{ "flux": 111, "time_tag": "..." }]   (seen live 2026-12-29)
+//       formerly { "Flux": "142", "TimeStamp": "..." }
 //   https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json
-//     → [["time_tag","Kp","a_running","station_count"], ["…","2.33",…], …]
+//     → [{ "time_tag": "...", "Kp": 4.00, ... }, …]
+//       formerly [["time_tag","Kp",…], ["…","2.33",…], …]
 // Parsers below tolerate both object and table shapes defensively.
 //
 // Interpretation thresholds follow standard HF operating conventions:
@@ -26,6 +28,12 @@ export const SWPC_KINDEX_URL = 'https://services.swpc.noaa.gov/products/noaa-pla
 // Parse the 10.7 cm solar flux payload → { sfi, time } or null.
 export function parseFluxPayload(json) {
   if (!json) return null;
+  // Array-of-objects form: [{ flux: 111, time_tag: "…" }] — newest last. NOAA
+  // moved to this and the app dropped every reading in silence (v1.69).
+  if (Array.isArray(json) && json.length > 0 && json[json.length - 1]
+      && typeof json[json.length - 1] === 'object' && !Array.isArray(json[json.length - 1])) {
+    return parseFluxPayload(json[json.length - 1]);
+  }
   // Object form: { Flux: "142", TimeStamp: "…" } (key casing varies)
   if (!Array.isArray(json) && typeof json === 'object') {
     var key = Object.keys(json).find(function(k) { return k.toLowerCase() === 'flux'; });
@@ -122,4 +130,53 @@ export function spaceWxAdvice(params) {
     advice.push('Low solar flux lowers the critical frequency: ' + freqMHz + ' MHz may punch through the ionosphere instead of reflecting for NVIS, especially at night. 2–8 MHz is the safer NVIS window right now.');
   }
   return advice;
+}
+
+// ── THE STORED READING (v1.69) ────────────────────────────────────────────────
+// Solar flux and Kp arrive from two feeds, and either can fail alone. One
+// shared timestamp meant that when only Kp came down, a months-old flux was
+// re-stamped and shown as LIVE. Each now carries its own time.
+//
+// They also age differently. Solar flux drifts over weeks (one solar rotation
+// is 27 days), so an old one still beats the built-in guess for a while. Kp is
+// a 3-hour index: a storm reading from yesterday says nothing about now, and
+// using it closed good paths for as long as the phone stayed offline.
+export const SFI_USABLE_MS = 27 * 24 * 3600 * 1000;
+export const KP_USABLE_MS = 12 * 3600 * 1000;
+
+// Merge new parsed readings (either may be null) into what was stored.
+export function mergeReading(prev, flux, kidx, now) {
+  prev = prev && typeof prev === 'object' ? prev : {};
+  var had = typeof prev.fetchedAt === 'number' ? prev.fetchedAt : null;
+  return {
+    sfi: flux ? flux.sfi : (typeof prev.sfi === 'number' ? prev.sfi : null),
+    sfiAt: flux ? now : (prev.sfiAt !== undefined ? prev.sfiAt : had),
+    kp: kidx ? kidx.kp : (typeof prev.kp === 'number' ? prev.kp : null),
+    kpAt: kidx ? now : (prev.kpAt !== undefined ? prev.kpAt : had),
+    fetchedAt: now,
+    v: 2,
+  };
+}
+
+// What may be USED now: a value past its useful life is null, and callers fall
+// back to the default sun and quiet conditions, which the screen says.
+export function usableReading(v, now) {
+  var out = { sfi: null, kp: null, sfiAt: null, kpAt: null };
+  if (!v || typeof v !== 'object') return out;
+  // Stored before v1.69: the single timestamp cannot vouch for the flux (it
+  // was refreshed whenever Kp arrived, and flux had stopped arriving), so
+  // that flux is dropped rather than trusted.
+  var legacy = v.v !== 2;
+  var fresh = function(at, max) { return typeof at === 'number' && now - at < max && at - now < 3600000; };
+  if (!legacy && typeof v.sfi === 'number' && fresh(v.sfiAt, SFI_USABLE_MS)) { out.sfi = v.sfi; out.sfiAt = v.sfiAt; }
+  var kAt = legacy ? v.fetchedAt : v.kpAt;
+  if (typeof v.kp === 'number' && fresh(kAt, KP_USABLE_MS)) { out.kp = v.kp; out.kpAt = kAt; }
+  return out;
+}
+
+export function ageLabel(at, now) {
+  if (typeof at !== 'number') return '';
+  var min = Math.max(0, (now - at) / 60000);
+  return min < 30 ? 'LIVE' : min < 120 ? Math.round(min) + ' MIN OLD'
+    : min < 48 * 60 ? Math.round(min / 60) + ' H OLD' : Math.round(min / 1440) + ' DAYS OLD';
 }
