@@ -11,6 +11,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'vite.config.js'
+      - 'scripts/release/**'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
 
