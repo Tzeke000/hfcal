@@ -1337,6 +1337,9 @@ describe('AI month and power knobs', { skip: SKIP, concurrency: 1 }, () => {
 
   test('setTxWatts moves the LUF and only the LUF', async () => {
     const page = await newPage(browser);
+    // The MUF follows the clock to the minute, so two readings either side of
+    // hh:mm:00 differ with nothing wrong. Hold the clock still (v1.69).
+    await page.clock.setFixedTime(new Date());
     await page.evaluate(() => window.HFCalc.calculate(
       { from: 'N 34:54:03 W 076:52:50', to: 'N 26:21:00 E 127:46:00', freq: '14.2' }));
     const r = await page.evaluate(async () => {
